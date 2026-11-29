@@ -12,10 +12,10 @@ namespace Cove
 {
     public enum GameState { Title, Day, Tide, Over }
     public enum BT { Sand, Grass, Dirt, Stone, Wood }
-    public enum FK { None, Tree, Palm, Rock, Hut, Log, Pebble, Sapling }
+    public enum FK { None, Tree, Palm, Rock, Hut, Log, Pebble, Sapling, Chest }
 
     public class Block { public BT type; public int hp = 2; public Transform t; public float pop, fall; }
-    public class Feature { public FK kind; public int x, z, hp, maxHp; public Transform t; public float shake, age = 0f, pop; }
+    public class Feature { public FK kind; public int x, z, hp, maxHp; public Transform t; public float shake, age = 0f, pop; public Transform[] vill; public bool lost; }
     public class Tag : MonoBehaviour { public int x, z; public Feature f; }
     class Bit { public Transform t; public Vector3 v, w; public float life, max, s; public float floor; }
     class Ring { public Transform t; public Material m; public float life, max, size; public Color c; }
@@ -24,8 +24,8 @@ namespace Cove
     class Doomed { public Transform t; public float age; public int mode; public Vector3 axis, start, drift; }
     class BotStep { public Vector3 world; public bool down; public float wait; public bool screenFixed; public Vector2 screen; }
 
-    /// Builds the whole game at start and runs it: a tiny cube island, a hut, and a tide that rises every round.
-    /// Chop trees and rocks for blocks, drag over the island to stack a sea wall, keep the hut dry.
+    /// Builds the whole game at start and runs it: a tiny cube island with a growing village and a rogue wave every round.
+    /// Chop trees and rocks for blocks, pick a block, drag to build breakwaters, keep the huts dry.
     public class Game : MonoBehaviour
     {
         [SerializeField] Shader litShader, waterShader, fxShader, skyShader;
@@ -37,17 +37,22 @@ namespace Cove
         public static float clock;
         public static float simSpeed = 1f;
         public const int N = 13, C = 6, MaxH = 9;
-        public static float Level(int k) => 0.5f + 0.75f * k;
+        public const float SEA = 0.5f;
+        public float Wvis => SEA;
 
         public GameState state = GameState.Title;
-        public int tide, best, wood, stone, placedTotal, choppedTotal, seed = 7;
-        public BT sel = BT.Wood;
-        public float W, Wvis, dayT, dayLen, tideT, overT, heldT;
+        public int wave, best, wood, stone, placedTotal, choppedTotal, saved, seed = 7;
+        public BT? tool = null;
+        public float dayT, dayLen, waveT, overT;
         public readonly List<Block>[,] cols = new List<Block>[N, N];
         public readonly Feature[,] feat = new Feature[N, N];
-        public bool[,] flooded = new bool[N, N];
-        bool[,] visFlood = new bool[N, N], ghost = new bool[N, N];
-        public const int hx = C, hz = C;
+        public bool[,] sea = new bool[N, N];
+        public float[,] pred = new float[N, N];
+        float[,] surge = new float[N, N], shown = new float[N, N]; int[,] parent = new int[N, N];
+        bool[,] splashed = new bool[N, N];
+        public readonly List<Feature> huts = new List<Feature>();
+        public Vector2Int dir = new Vector2Int(-1, 0), dir2 = Vector2Int.zero;
+        public float H;
         public bool bot, botCursor = true, botSkip = true;
         public Camera cam;
         Sfx sfx;
@@ -56,10 +61,11 @@ namespace Cove
         Mesh crackedMesh;
         Transform world, blocksRoot, featRoot, fxRoot;
         Mesh waterMesh, ghostMesh; Transform waterT, ghostT;
-        public float yaw = 35f; float shake, zoomR = 6f; bool ghostDirty = true, hutDoomed;
-        Feature hut; Transform[] villagers = new Transform[2];
-        float Wfrom, Wto; bool crested;
+        Transform crest, crest2; TextMeshPro crestLbl;
+        public float yaw = 35f; float shake, zoomR = 6f; bool predDirty = true, waveDone, impacted;
+        readonly List<TextMeshPro> warnMarks = new List<TextMeshPro>();
         System.Random rng = new System.Random(7);
+        int lostThisWave;
 
         // fx pools
         readonly List<Bit> bits = new List<Bit>(); readonly List<Ring> rings = new List<Ring>();
@@ -76,12 +82,12 @@ namespace Cove
 
         // UI
         Canvas canvas; CanvasScaler scaler; RectTransform uiRoot;
-        TextMeshProUGUI tideLbl, bestLbl, timerLbl, hutLbl, hintLbl, bannerLbl, woodCnt, stoneCnt, titleLbl, subLbl, tapLbl, overTitle, overBody, overTap, tideBtnLbl;
-        Image timerFill, woodBtn, stoneBtn, tideBtn, cursorImg, cursorRing, overPanel, dim;
+        TextMeshProUGUI tideLbl, bestLbl, timerLbl, hutLbl, hintLbl, bannerLbl, woodCnt, stoneCnt, titleLbl, subLbl, tapLbl, overTitle, overBody, overTap, tideBtnLbl, woodCap, stoneCap;
+        Image timerFill, woodBtn, stoneBtn, tideBtn, cursorImg, cursorRing, overPanel, dim, woodGlow, stoneGlow;
         RectTransform woodIcon, stoneIcon, titleGroup, overGroup, bannerRt;
         float woodPunch, stonePunch, bannerT = 99f, hintT; string hintKey = "";
         int shownWood, shownStone; float lastTick;
-        bool everChopped, everBuilt;
+        bool everChopped, everBuilt, everSelected;
 
         public static Color Hex(string h) { ColorUtility.TryParseHtmlString(h, out var c); return c; }
         static readonly Color cSand = Hex("#f2d79b"), cSandS = Hex("#e0bf7d"), cGrass = Hex("#62c443"), cGrassS = Hex("#8a6a3e"),
@@ -294,12 +300,12 @@ namespace Cove
                     AddBlock(x, z, t, false);
                 }
             }
-            // hut
-            hut = AddFeature(hx, hz, FK.Hut);
+            huts.Clear();
+            AddHut(C, C);
             // trees, palms, rocks
             var cells = new List<Vector2Int>();
             for (int x = 1; x < N - 1; x++) for (int z = 1; z < N - 1; z++)
-                if (Top(x, z) >= 1 && Mathf.Max(Mathf.Abs(x - hx), Mathf.Abs(z - hz)) >= 3) cells.Add(new Vector2Int(x, z));
+                if (Top(x, z) >= 1 && Mathf.Max(Mathf.Abs(x - C), Mathf.Abs(z - C)) >= 2) cells.Add(new Vector2Int(x, z));
             Shuffle(cells);
             int trees = 0, palms = 0, rocks = 0;
             foreach (var c in cells)
@@ -312,11 +318,21 @@ namespace Cove
             }
             int logs = 0;
             foreach (var c in cells) { if (logs >= 2) break; if (feat[c.x, c.y] == null && Top(c.x, c.y) == 1) { AddFeature(c.x, c.y, FK.Log); logs++; } }
-            W = Wvis = Level(0); tide = 0;
-            Flood(W, flooded); Copy(flooded, visFlood);
-            BuildWater(waterMesh, visFlood, true);
-            waterT.position = new Vector3(0, Wvis - 0.1f, 0);
-            ghostDirty = true;
+            // a second hut on lower ground near the edge: the first wave comes for it
+            var lows = new List<Vector2Int>();
+            for (int x = 2; x < N - 2; x++) for (int z = 2; z < N - 2; z++)
+            {
+                int d = Mathf.Max(Mathf.Abs(x - C), Mathf.Abs(z - C));
+                if (Top(x, z) == 2 && d >= 2 && d <= 3 && feat[x, z] == null) lows.Add(new Vector2Int(x, z));
+            }
+            Shuffle(lows);
+            if (lows.Count > 0) AddHut(lows[0].x, lows[0].y);
+            wave = 0; saved = 0;
+            Sea();
+            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { surge[x, z] = 0; shown[x, z] = 0; }
+            PickWave();
+            predDirty = true;
+            BuildWaterMesh();
         }
 
         bool NearFeature(int x, int z)
@@ -352,12 +368,12 @@ namespace Cove
             Destroy(b.t.gameObject);
             col.RemoveAt(y);
             for (int i = y; i < col.Count; i++) { col[i].fall += 1f; col[i].t.localPosition = CellPos(x, z, i + 0.5f + col[i].fall); }
-            ghostDirty = true;
+            predDirty = true;
         }
 
         Feature AddFeature(int x, int z, FK k)
         {
-            var f = new Feature { kind = k, x = x, z = z };
+            var f = new Feature { kind = k, x = x, z = z, vill = new Transform[2] };
             var go = new GameObject(k.ToString()); go.transform.SetParent(featRoot, false);
             go.transform.localPosition = CellPos(x, z, Top(x, z));
             f.t = go.transform;
@@ -399,6 +415,14 @@ namespace Cove
                     vb.Box(new Vector3(0, 0.18f, 0), new Vector3(0.42f, 0.36f, 0.4f), cStone, cStoneT, Quaternion.Euler(0, 25f, 0));
                     vb.Box(new Vector3(0.22f, 0.12f, 0.15f), new Vector3(0.24f, 0.24f, 0.24f), Tint(cStone, -0.05f), cStoneT);
                     break;
+                case FK.Chest:
+                    f.hp = f.maxHp = 1;
+                    vb.Box(new Vector3(0, 0.18f, 0), new Vector3(0.6f, 0.36f, 0.42f), Hex("#a0612d"));
+                    vb.Box(new Vector3(0, 0.4f, 0), new Vector3(0.62f, 0.14f, 0.44f), Hex("#c07a3a"), Hex("#d48d48"));
+                    vb.Box(new Vector3(0, 0.2f, -0.215f), new Vector3(0.12f, 0.16f, 0.03f), Hex("#ffd23f"));
+                    vb.Box(new Vector3(-0.22f, 0.25f, 0), new Vector3(0.06f, 0.5f, 0.45f), Hex("#ffd23f"));
+                    vb.Box(new Vector3(0.22f, 0.25f, 0), new Vector3(0.06f, 0.5f, 0.45f), Hex("#ffd23f"));
+                    break;
                 case FK.Sapling:
                     f.hp = f.maxHp = 1;
                     vb.Box(new Vector3(0, 0.18f, 0), new Vector3(0.1f, 0.36f, 0.1f), cTrunk);
@@ -422,7 +446,7 @@ namespace Cove
             {
                 var bc = go.AddComponent<BoxCollider>();
                 bc.center = new Vector3(0, k == FK.Tree || k == FK.Palm ? 0.9f : 0.3f, 0);
-                bc.size = k == FK.Tree || k == FK.Palm ? new Vector3(0.95f, 1.9f, 0.95f) : new Vector3(0.9f, 0.7f, 0.9f);
+                bc.size = k == FK.Tree || k == FK.Palm ? new Vector3(0.95f, 1.9f, 0.95f) : new Vector3(0.95f, 0.8f, 0.95f);
                 var tag = go.AddComponent<Tag>(); tag.x = x; tag.z = z; tag.f = f;
             }
             else
@@ -439,61 +463,132 @@ namespace Cove
                     vv.Box(new Vector3(0.04f, 0.31f, -0.087f), new Vector3(0.03f, 0.04f, 0.01f), Hex("#222222"));
                     vv.Box(new Vector3(0, 0.39f, 0), new Vector3(0.18f, 0.04f, 0.18f), i == 0 ? Hex("#6b3d1f") : Hex("#2b2b2b"));
                     var vg = MeshObj("Villager" + i, go.transform, vv.Build("villager"), lit, new Vector3(i == 0 ? -0.33f : 0.33f, 0.0f, -0.4f));
-                    villagers[i] = vg.transform;
+                    f.vill[i] = vg.transform;
                 }
             }
             if (k != FK.Hut) vis.transform.localRotation = Quaternion.Euler(0, (x * 37 + z * 11) % 4 * 90f, 0);
             feat[x, z] = f;
-            f.pop = k == FK.Hut ? 0 : 1f;
+            f.pop = 1f;
             return f;
         }
 
-        void RemoveFeature(Feature f) { if (feat[f.x, f.z] == f) feat[f.x, f.z] = null; if (f.t) Destroy(f.t.gameObject); ghostDirty = true; }
+        void RemoveFeature(Feature f) { if (feat[f.x, f.z] == f) feat[f.x, f.z] = null; if (f.t) Destroy(f.t.gameObject); predDirty = true; }
 
-        // ---------------------------------------------------------------- flood
-        public void Flood(float level, bool[,] o)
+        // ---------------------------------------------------------------- water and waves
+        static readonly Vector2Int[] D4 = { new Vector2Int(1, 0), new Vector2Int(-1, 0), new Vector2Int(0, 1), new Vector2Int(0, -1) };
+        static string DirName(Vector2Int d) => d.x < 0 ? "E" : d.x > 0 ? "W" : d.y < 0 ? "N" : "S";
+
+        /// The calm sea: cells below sea level connected to the edge.
+        void Sea()
         {
-            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) o[x, z] = false;
+            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) sea[x, z] = false;
             var q = new Queue<Vector2Int>();
             for (int x = 0; x < N; x++) for (int z = 0; z < N; z++)
-                if ((x == 0 || z == 0 || x == N - 1 || z == N - 1) && Top(x, z) < level) { o[x, z] = true; q.Enqueue(new Vector2Int(x, z)); }
+                if ((x == 0 || z == 0 || x == N - 1 || z == N - 1) && Top(x, z) < SEA) { sea[x, z] = true; q.Enqueue(new Vector2Int(x, z)); }
             while (q.Count > 0)
             {
                 var c = q.Dequeue();
-                for (int d = 0; d < 4; d++)
+                foreach (var d in D4)
                 {
-                    int ax = c.x + (d == 0 ? 1 : d == 1 ? -1 : 0), az = c.y + (d == 2 ? 1 : d == 3 ? -1 : 0);
-                    if (!In(ax, az) || o[ax, az] || Top(ax, az) >= level) continue;
-                    o[ax, az] = true; q.Enqueue(new Vector2Int(ax, az));
+                    int ax = c.x + d.x, az = c.y + d.y;
+                    if (!In(ax, az) || sea[ax, az] || Top(ax, az) >= SEA) continue;
+                    sea[ax, az] = true; q.Enqueue(new Vector2Int(ax, az));
                 }
             }
         }
 
-        static void Copy(bool[,] a, bool[,] b) { for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) b[x, z] = a[x, z]; }
-        static bool Same(bool[,] a, bool[,] b) { for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) if (a[x, z] != b[x, z]) return false; return true; }
-        bool Wet(bool[,] f, int x, int z) => !In(x, z) || f[x, z];
+        public static float WaveHeight(int round) => 2.75f + 0.3f * (round - 1) + (round % 4 == 0 ? 0.35f : 0f);
 
-        void BuildWater(Mesh m, bool[,] f, bool outer)
+        void PickWave()
+        {
+            int r = wave + 1;
+            H = WaveHeight(r);
+            if (r == 1 && huts.Count > 1)
+            {
+                // the first wave comes from the side of the low hut
+                var h = huts[1]; int dx = h.x - C, dz = h.z - C;
+                dir = Mathf.Abs(dx) >= Mathf.Abs(dz) ? new Vector2Int(dx > 0 ? -1 : 1, 0) : new Vector2Int(0, dz > 0 ? -1 : 1);
+            }
+            else dir = D4[rng.Next(4)];
+            dir2 = r % 4 == 0 ? new Vector2Int(dir.y, dir.x) * (rng.Next(2) == 0 ? 1 : -1) : Vector2Int.zero;
+            predDirty = true;
+        }
+
+        /// Where a wave of height h travelling along d reaches, and how high: a max-level flood where water loses
+        /// a little height per cell going forward, more going sideways, a lot going back. extra = virtual blocks (bot).
+        public void Surge(Vector2Int d, float h, float[,] w, int[,] extra, int[,] par)
+        {
+            var open = new List<Vector3Int>();
+            int ex = d.x < 0 ? N - 1 : d.x > 0 ? 0 : -1, ez = d.y < 0 ? N - 1 : d.y > 0 ? 0 : -1;
+            for (int i = 0; i < N; i++)
+            {
+                int x = ex >= 0 ? ex : i, z = ez >= 0 ? ez : i;
+                float top = Top(x, z) + (extra != null ? extra[x, z] : 0);
+                if (h > top && h > w[x, z]) { w[x, z] = h; if (par != null) par[x, z] = -1; open.Add(new Vector3Int(x, z, 0)); }
+            }
+            int guard = 0;
+            while (open.Count > 0 && guard++ < 5000)
+            {
+                int bi = 0; for (int i = 1; i < open.Count; i++) if (w[open[i].x, open[i].y] > w[open[bi].x, open[bi].y]) bi = i;
+                var c = open[bi]; open.RemoveAt(bi);
+                float lv = w[c.x, c.y];
+                foreach (var s in D4)
+                {
+                    int ax = c.x + s.x, az = c.y + s.y; if (!In(ax, az)) continue;
+                    float step = s == d ? 0.08f : s == -d ? 1.0f : 0.5f;
+                    float cand = lv - step;
+                    float top = Top(ax, az) + (extra != null ? extra[ax, az] : 0);
+                    if (cand > top && cand > w[ax, az] + 0.001f) { w[ax, az] = cand; if (par != null) par[ax, az] = c.x * 100 + c.y; open.Add(new Vector3Int(ax, az, 0)); }
+                }
+            }
+        }
+
+        public void Predict(float[,] w, int[,] extra, int[,] par)
+        {
+            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { w[x, z] = 0; if (par != null) par[x, z] = -1; }
+            Surge(dir, H, w, extra, par);
+            if (dir2 != Vector2Int.zero) Surge(dir2, H - 0.3f, w, extra, par);
+        }
+
+        public bool HutHit(Feature h, float[,] w, int[,] extra = null) => w[h.x, h.z] > Top(h.x, h.z) + (extra != null ? extra[h.x, h.z] : 0);
+        public int HutsInDanger() { int n = 0; foreach (var h in huts) if (!h.lost && HutHit(h, pred)) n++; return n; }
+        public int HutsAlive() { int n = 0; foreach (var h in huts) if (!h.lost) n++; return n; }
+
+        // the water mesh: calm sea plus the surge, one quad grid per wet cell at its own height
+        float CellLevel(int x, int z) => Mathf.Max(sea[x, z] ? SEA : 0f, shown[x, z]);
+
+        void BuildWaterMesh()
+        {
+            var lv = new float[N, N];
+            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { float l = CellLevel(x, z); lv[x, z] = l > Top(x, z) + 0.02f ? l : 0f; }
+            BuildWater(waterMesh, lv, true, true);
+        }
+
+        void BuildWater(Mesh m, float[,] lv, bool outer, bool foamEdges)
         {
             var v = new List<Vector3>(); var c = new List<Color>(); var t = new List<int>();
             const int S = 4;
             for (int x = 0; x < N; x++)
             for (int z = 0; z < N; z++)
             {
-                if (!f[x, z]) continue;
-                bool wl = !Wet(f, x - 1, z), wr = !Wet(f, x + 1, z), wd = !Wet(f, x, z - 1), wu = !Wet(f, x, z + 1);
-                bool shore = wl || wr || wd || wu || !Wet(f, x - 1, z - 1) || !Wet(f, x + 1, z + 1) || !Wet(f, x - 1, z + 1) || !Wet(f, x + 1, z - 1);
+                float y = lv[x, z]; if (y <= 0) continue;
+                bool wl = Dry(lv, x - 1, z, y), wr = Dry(lv, x + 1, z, y), wd = Dry(lv, x, z - 1, y), wu = Dry(lv, x, z + 1, y);
+                bool shore = wl || wr || wd || wu;
                 int b = v.Count;
                 for (int i = 0; i <= S; i++)
                 for (int j = 0; j <= S; j++)
                 {
                     float u = i / (float)S, w = j / (float)S;
-                    v.Add(new Vector3(x - C - 0.5f + u, 0, z - C - 0.5f + w));
+                    v.Add(new Vector3(x - C - 0.5f + u, y - 0.1f, z - C - 0.5f + w));
                     float foam = 0;
-                    if (wl) foam = Mathf.Max(foam, 1 - u / 0.3f);
-                    if (wr) foam = Mathf.Max(foam, 1 - (1 - u) / 0.3f);
-                    if (wd) foam = Mathf.Max(foam, 1 - w / 0.3f);
-                    if (wu) foam = Mathf.Max(foam, 1 - (1 - w) / 0.3f);
+                    if (foamEdges)
+                    {
+                        if (wl) foam = Mathf.Max(foam, 1 - u / 0.3f);
+                        if (wr) foam = Mathf.Max(foam, 1 - (1 - u) / 0.3f);
+                        if (wd) foam = Mathf.Max(foam, 1 - w / 0.3f);
+                        if (wu) foam = Mathf.Max(foam, 1 - (1 - w) / 0.3f);
+                        if (y > SEA + 0.05f) foam = Mathf.Max(foam, 0.35f);
+                    }
                     c.Add(new Color(shore ? 1 : 0.4f, Mathf.Clamp01(foam), 0, 1));
                 }
                 for (int i = 0; i < S; i++)
@@ -512,9 +607,9 @@ namespace Cove
                 int n = all.Count, b = v.Count;
                 for (int i = 0; i < n; i++) for (int j = 0; j < n; j++)
                 {
-                    v.Add(new Vector3(all[i], 0, all[j]));
-                    float d = Mathf.Max(Mathf.Abs(all[i]), Mathf.Abs(all[j]));
-                    c.Add(new Color(Mathf.Clamp01(1 - (d - 6.5f) / 6f) * 0.5f, 0, 0, 1));
+                    v.Add(new Vector3(all[i], SEA - 0.1f, all[j]));
+                    float dd = Mathf.Max(Mathf.Abs(all[i]), Mathf.Abs(all[j]));
+                    c.Add(new Color(Mathf.Clamp01(1 - (dd - 6.5f) / 6f) * 0.5f, 0, 0, 1));
                 }
                 for (int i = 0; i < n - 1; i++) for (int j = 0; j < n - 1; j++)
                 {
@@ -526,16 +621,44 @@ namespace Cove
             }
             m.Clear(); m.SetVertices(v); m.SetColors(c); m.SetTriangles(t, 0);
             var nr = new Vector3[v.Count]; for (int i = 0; i < nr.Length; i++) nr[i] = Vector3.up; m.normals = nr;
-            m.bounds = new Bounds(Vector3.zero, new Vector3(200, 2, 200));
+            m.bounds = new Bounds(Vector3.zero, new Vector3(200, 20, 200));
+        }
+
+        bool Dry(float[,] lv, int x, int z, float y) => In(x, z) && lv[x, z] <= 0 && Top(x, z) >= y - 0.02f;
+
+        // ---------------------------------------------------------------- huts
+        Feature AddHut(int x, int z)
+        {
+            var f = AddFeature(x, z, FK.Hut);
+            huts.Add(f);
+            return f;
+        }
+
+        void NewHut()
+        {
+            if (HutsAlive() >= 4) return;
+            var cells = new List<Vector2Int>();
+            for (int x = 2; x < N - 2; x++) for (int z = 2; z < N - 2; z++)
+            {
+                if (feat[x, z] != null || sea[x, z] || Top(x, z) < 2 || Top(x, z) > 3) continue;
+                if (cols[x, z][cols[x, z].Count - 1].type != BT.Grass) continue;
+                bool near = false;
+                foreach (var h in huts) if (!h.lost && Mathf.Max(Mathf.Abs(h.x - x), Mathf.Abs(h.z - z)) < 2) near = true;
+                if (!near) cells.Add(new Vector2Int(x, z));
+            }
+            if (cells.Count == 0) return;
+            var c = cells[rng.Next(cells.Count)];
+            AddHut(c.x, c.y);
+            Ring(CellPos(c.x, c.y, Top(c.x, c.y) + 0.05f), new Color(1, 1, 0.7f, 0.9f), 2f);
+            Float(CellPos(c.x, c.y, Top(c.x, c.y) + 1.6f), "NEW HUT!", Hex("#fff36b"));
         }
 
         // ---------------------------------------------------------------- game flow
         public void StartGame()
         {
             ShowTitle(false); ShowOver(false);
-            if (tide > 0 || state == GameState.Over) NewIsland(seed + 1);
-            wood = 0; stone = 0; shownWood = shownStone = 0; tide = 0; sel = BT.Wood; placedTotal = choppedTotal = 0;
-            hutDoomed = false;
+            if (wave > 0 || state == GameState.Over || HutsAlive() < huts.Count) NewIsland(seed + 1);
+            wood = 0; stone = 0; shownWood = shownStone = 0; tool = null; placedTotal = choppedTotal = 0;
             BeginDay();
             sfx.StartJingle(); sfx.Music(true);
             Hint("chop", "TAP TREES TO CHOP!");
@@ -544,71 +667,164 @@ namespace Cove
         void BeginDay()
         {
             state = GameState.Day;
-            dayLen = Mathf.Max(14f, 22f - 2f * tide);
-            if (tide == 0) dayLen = 20f;
-            dayT = dayLen; ghostDirty = true; lastTick = 99;
+            dayLen = wave == 0 ? 24f : Mathf.Max(13f, 19f - wave);
+            dayT = dayLen; predDirty = true; lastTick = 99;
         }
 
         public void TideNow() { if (state == GameState.Day) dayT = Mathf.Min(dayT, 0.01f); }
 
-        void StartTide()
+        void StartWave()
         {
-            state = GameState.Tide; tideT = 0; crested = false;
-            Wfrom = W; Wto = Level(tide + 1);
+            state = GameState.Tide; waveT = 0; waveDone = false; impacted = false; lostThisWave = 0;
+            Predict(surge, null, null);
+            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) splashed[x, z] = false;
             sfx.Wave();
             ReleaseStroke();
             Hint("", "");
         }
 
-        void Crest()
+        // progress of the crest along d for a cell: 0 at the entry edge, 1 at the far edge
+        static float Along(Vector2Int d, int x, int z)
         {
-            crested = true;
-            W = Wto; tide++;
-            // waves wear wood on the sea side
-            Flood(W, flooded);
-            int broke = 0;
+            float p = d.x != 0 ? (d.x > 0 ? x : N - 1 - x) : (d.y > 0 ? z : N - 1 - z);
+            return p / (N - 1);
+        }
+
+        const float WaveRun = 2.4f, WaveHold = 0.7f, WaveDrain = 1.3f;
+
+        void UpdateWave(float dt)
+        {
+            waveT += dt;
+            float s = Mathf.Clamp01(waveT / WaveRun) * 1.25f - 0.1f;
+            bool changed = false;
             for (int x = 0; x < N; x++)
             for (int z = 0; z < N; z++)
             {
-                if (flooded[x, z]) continue;
-                if (!(Wet(flooded, x - 1, z) || Wet(flooded, x + 1, z) || Wet(flooded, x, z - 1) || Wet(flooded, x, z + 1))) continue;
-                // the block at the waterline takes the wave
-                var col = cols[x, z];
-                int y = Mathf.FloorToInt(W);
-                if (y < col.Count && col[y].type == BT.Wood)
+                float target = 0;
+                if (surge[x, z] > 0)
                 {
-                    var b = col[y];
-                    b.hp--;
-                    if (b.hp <= 0) { RemoveBlock(x, z, y, true); broke++; }
-                    else { b.t.GetComponent<MeshFilter>().sharedMesh = Cracked(); Bits(b.t.position, cWood, 4, 2f); }
+                    float a = Along(dir, x, z);
+                    if (dir2 != Vector2Int.zero) a = Mathf.Min(a, Along(dir2, x, z));
+                    if (s >= a) target = surge[x, z];
+                }
+                if (waveT > WaveRun + WaveHold) target = Mathf.Lerp(surge[x, z], 0, Mathf.Clamp01((waveT - WaveRun - WaveHold) / WaveDrain));
+                if (waveT > WaveRun + WaveHold + WaveDrain) target = 0;
+                if (Mathf.Abs(shown[x, z] - target) > 0.001f)
+                {
+                    bool arrive = shown[x, z] <= 0 && target > 0;
+                    shown[x, z] = target; changed = true;
+                    if (arrive && target > Top(x, z))
+                    {
+                        if (Random.value < 0.45f) Bits(CellPos(x, z, target), Hex("#e8fbff"), 2, 3f);
+                        // water slams into the dry neighbours: spray
+                        foreach (var d in D4)
+                        {
+                            int ax = x + d.x, az = z + d.y;
+                            if (!In(ax, az) || splashed[ax, az] || surge[ax, az] > Top(ax, az)) continue;
+                            if (Top(ax, az) > Top(x, z) && Top(ax, az) + 0.3f > SEA)
+                            {
+                                splashed[ax, az] = true;
+                                var p = CellPos(ax, az, Mathf.Min(target, Top(ax, az)) + 0.3f) - new Vector3(d.x, 0, d.y) * 0.5f;
+                                Bits(p, Hex("#f2fdff"), 5, 5.5f);
+                                sfx.Splash();
+                            }
+                        }
+                        var f = feat[x, z];
+                        if (f != null && f.kind == FK.Hut && !f.lost) HutLost(f);
+                    }
                 }
             }
-            Flood(W, flooded);
-            // features under water are lost
+            if (changed) BuildWaterMesh();
+            // crest object
+            UpdateCrest(true, s);
+            if (!impacted && s > 0.35f) { impacted = true; shake = 0.6f; }
+            if (!waveDone && waveT > WaveRun + 0.2f) AfterImpact();
+            if (waveT > WaveRun + WaveHold + WaveDrain + 1.0f) EndWave();
+        }
+
+        void HutLost(Feature h)
+        {
+            h.lost = true; lostThisWave++;
+            if (feat[h.x, h.z] == h) feat[h.x, h.z] = null;
+            var d = new Doomed { t = h.t, mode = 2, start = h.t.position };
+            var away = new Vector3(dir.x, 0, dir.y); d.drift = away;
+            var col = h.t.GetComponent<Collider>(); if (col) Destroy(col);
+            doomed.Add(d);
+            Float(h.t.position + Vector3.up * 1.6f, "HUT LOST!", Hex("#ff8a7a"));
+            sfx.Fell();
+            predDirty = true;
+        }
+
+        void AfterImpact()
+        {
+            waveDone = true;
+            // damage: wood at the waterline on the side the water came from; overtopped wood tops wash away
+            for (int x = 0; x < N; x++)
+            for (int z = 0; z < N; z++)
+            {
+                var col = cols[x, z]; if (col.Count == 0) continue;
+                if (surge[x, z] > Top(x, z))
+                {
+                    var top = col[col.Count - 1];
+                    if (top.type == BT.Wood && col.Count > 1 && feat[x, z] == null) { top.hp--; if (top.hp <= 0) RemoveBlock(x, z, col.Count - 1, true); else Crack(top); }
+                    continue;
+                }
+                float imp = 0;
+                foreach (var d in D4) { int ax = x + d.x, az = z + d.y; if (In(ax, az)) imp = Mathf.Max(imp, surge[ax, az]); }
+                if (imp <= SEA + 0.6f) continue;
+                int y = Mathf.Min(Mathf.FloorToInt(imp), col.Count - 1);
+                for (; y >= 0; y--) if (col[y].type == BT.Wood) break;
+                if (y < 0 || y < imp - 2) continue;
+                var b = col[y]; b.hp--;
+                if (b.hp <= 0) RemoveBlock(x, z, y, true); else Crack(b);
+            }
+            // trees, logs and saplings under the surge are lost
             for (int x = 0; x < N; x++)
             for (int z = 0; z < N; z++)
             {
                 var f = feat[x, z];
-                if (f == null || !flooded[x, z] || f.kind == FK.Hut) continue;
+                if (f == null || f.kind == FK.Hut || surge[x, z] <= Top(x, z)) continue;
                 Doom(f.t, f.kind == FK.Tree || f.kind == FK.Palm ? 0 : 1);
                 feat[x, z] = null;
                 if (f.kind == FK.Tree || f.kind == FK.Palm) sfx.Fell();
             }
-            shake = 0.5f;
-            if (flooded[hx, hz]) { GameOver(); return; }
-            // washups and growth
+        }
+
+        void Crack(Block b) { b.t.GetComponent<MeshFilter>().sharedMesh = Cracked(); Bits(b.t.position, cWood, 4, 2f); }
+
+        void EndWave()
+        {
+            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { shown[x, z] = 0; surge[x, z] = 0; }
+            Sea(); BuildWaterMesh();
+            wave++;
+            int alive = HutsAlive();
+            if (alive == 0) { GameOver(); return; }
+            saved += alive * 2;
+            bannerLbl.text = lostThisWave == 0 ? "ALL " + alive + " HUTS SAFE!" : alive + " HUT" + (alive > 1 ? "S" : "") + " SAFE";
+            bannerLbl.color = lostThisWave == 0 ? Hex("#fff36b") : Hex("#ffd0a0");
+            bannerT = 0;
+            if (lostThisWave == 0) { sfx.Held(); foreach (var h in huts) if (!h.lost) Confetti(h.t.position + Vector3.up * 1.2f); }
+            Float(CellPos(C, C, 5.5f), "+" + alive * 2 + " SAVED", Hex("#9dff8a"));
+            Washups();
+            NewHut();
+            PickWave();
+            BeginDay();
+        }
+
+        void Washups()
+        {
             var shoreCells = new List<Vector2Int>(); var dry = new List<Vector2Int>();
             for (int x = 1; x < N - 1; x++)
             for (int z = 1; z < N - 1; z++)
             {
-                if (flooded[x, z] || feat[x, z] != null) continue;
-                if (Mathf.Max(Mathf.Abs(x - hx), Mathf.Abs(z - hz)) <= 1) continue;
-                bool sh = Wet(flooded, x - 1, z) || Wet(flooded, x + 1, z) || Wet(flooded, x, z - 1) || Wet(flooded, x, z + 1);
-                if (sh && Top(x, z) <= Mathf.CeilToInt(W) + 1) shoreCells.Add(new Vector2Int(x, z));
+                if (sea[x, z] || feat[x, z] != null) continue;
+                bool sh = false; foreach (var d in D4) if (sea[x + d.x, z + d.y]) sh = true;
+                if (sh && Top(x, z) <= 3) shoreCells.Add(new Vector2Int(x, z));
                 else if (Top(x, z) <= 4 && cols[x, z].Count > 0 && cols[x, z][cols[x, z].Count - 1].type == BT.Grass) dry.Add(new Vector2Int(x, z));
             }
             Shuffle(shoreCells); Shuffle(dry);
-            int logs = 2 + rng.Next(3), pebs = rng.Next(3), k = 0;
+            int logs = 3 + rng.Next(2), pebs = 1 + rng.Next(2), k = 0;
+            if (k < shoreCells.Count) { AddFeature(shoreCells[k].x, shoreCells[k].y, FK.Chest); k++; }
             for (int i = 0; i < logs && k < shoreCells.Count; i++, k++) AddFeature(shoreCells[k].x, shoreCells[k].y, FK.Log);
             for (int i = 0; i < pebs && k < shoreCells.Count; i++, k++) AddFeature(shoreCells[k].x, shoreCells[k].y, FK.Pebble);
             for (int x = 0; x < N; x++) for (int z = 0; z < N; z++)
@@ -617,10 +833,6 @@ namespace Cove
                 if (f != null && f.kind == FK.Sapling) { RemoveFeature(f); AddFeature(x, z, FK.Tree); }
             }
             for (int i = 0; i < 2 && i < dry.Count; i++) AddFeature(dry[i].x, dry[i].y, FK.Sapling);
-            heldT = 0; bannerLbl.text = "TIDE " + tide + " HELD!"; bannerT = 0;
-            sfx.Held();
-            Confetti(CellPos(hx, hz, Top(hx, hz) + 1.2f));
-            ghostDirty = true;
         }
 
         Mesh Cracked()
@@ -632,24 +844,90 @@ namespace Cove
 
         void GameOver()
         {
-            state = GameState.Over; overT = 0; hutDoomed = true;
-            int held = tide - 1;
-            if (held > best) { best = held; PlayerPrefs.SetInt("cove_best", best); }
-            feat[hx, hz] = null;
+            state = GameState.Over; overT = 0;
+            int survived = wave - 1;
+            if (survived > best) { best = survived; PlayerPrefs.SetInt("cove_best", best); }
             sfx.Fail(); sfx.Music(false);
-            overTitle.text = "FLOODED!";
-            overBody.text = "TIDES HELD: " + held + "\nBEST: " + best;
+            overTitle.text = "VILLAGE LOST!";
+            overBody.text = "WAVES SURVIVED: " + survived + "\nVILLAGERS SAVED: " + saved + "\nBEST: " + best;
             ReleaseStroke();
         }
 
         void Doom(Transform t, int mode)
         {
             var d = new Doomed { t = t, mode = mode, start = t.position };
-            var dir = t.position; dir.y = 0; if (dir.sqrMagnitude < 0.01f) dir = Vector3.forward;
-            d.axis = Vector3.Cross(Vector3.up, dir.normalized);
-            d.drift = dir.normalized;
+            var away = t.position; away.y = 0; if (away.sqrMagnitude < 0.01f) away = Vector3.forward;
+            d.axis = Vector3.Cross(Vector3.up, away.normalized);
+            d.drift = away.normalized;
             var col = t.GetComponent<Collider>(); if (col) Destroy(col);
             doomed.Add(d);
+        }
+
+        // crest: a wall of water on the side the wave comes from, growing while the day runs out, then sweeping across
+        void UpdateCrest(bool running, float s)
+        {
+            if (crest == null) BuildCrest();
+            bool show = state == GameState.Day || (state == GameState.Tide && waveT < WaveRun + 0.6f);
+            crest.gameObject.SetActive(show);
+            crest2.gameObject.SetActive(show && dir2 != Vector2Int.zero);
+            crestLbl.gameObject.SetActive(state == GameState.Day);
+            if (!show) return;
+            PlaceCrest(crest, dir, H, running, s);
+            if (dir2 != Vector2Int.zero) PlaceCrest(crest2, dir2, H - 0.3f, running, s);
+            var fwd = new Vector3(dir.x, 0, dir.y);
+            crestLbl.transform.position = -fwd * 5.6f + Vector3.up * (H * 0.5f + 2.6f + Mathf.Sin(clock * 3f) * 0.15f);
+            crestLbl.transform.rotation = cam.transform.rotation;
+            crestLbl.text = (dir2 != Vector2Int.zero ? "BIG WAVE\n" : "WAVE ") + H.ToString("0.0") + "m";
+        }
+
+        void PlaceCrest(Transform c, Vector2Int d, float h, bool running, float s)
+        {
+            var fwd = new Vector3(d.x, 0, d.y);
+            float grow = running ? 1f : Mathf.Lerp(0.35f, 1f, 1f - Mathf.Clamp01(dayT / Mathf.Max(1f, dayLen)));
+            float dist = running ? Mathf.Lerp(-7.8f, 8.5f, Mathf.Clamp01(s)) : -8.2f + Mathf.Sin(clock * 1.6f) * 0.2f;
+            float fade = running ? 1f - Mathf.Clamp01((waveT - WaveRun) / 0.6f) : 1f;
+            c.position = fwd * dist + Vector3.up * -1.0f;
+            c.rotation = Quaternion.LookRotation(fwd);
+            SetCrest(c, (h + 1.0f) * grow * fade);
+        }
+
+        void BuildCrest()
+        {
+            crest = MakeCrest("Crest"); crest2 = MakeCrest("Crest2");
+            var go = new GameObject("CrestLabel"); go.transform.SetParent(world, false);
+            crestLbl = go.AddComponent<TextMeshPro>();
+            crestLbl.font = font; if (fontOutline) crestLbl.fontSharedMaterial = fontOutline;
+            crestLbl.fontSize = 7; crestLbl.color = Hex("#ffffff"); crestLbl.alignment = TextAlignmentOptions.Center;
+            crestLbl.textWrappingMode = TextWrappingModes.NoWrap;
+        }
+
+        // a voxel wave: a wall of blue cubes (scaled to the wave height) with a white foam lip on top
+        Transform MakeCrest(string name)
+        {
+            var root = new GameObject(name).transform; root.SetParent(world, false);
+            var body = new VB(); var foam = new VB();
+            int w = N + 10;
+            for (int i = 0; i < w; i++)
+            {
+                float x = i - (w - 1) * 0.5f;
+                float j = Mathf.Sin(i * 1.7f) * 0.5f + 0.5f;
+                body.Box(new Vector3(x, 0.5f, 0), new Vector3(1f, 1f, 1.3f), Color.Lerp(Hex("#1a74d0"), Hex("#2a8ae6"), j), Color.Lerp(Hex("#3aa6f2"), Hex("#56bdfa"), j));
+                foam.Box(new Vector3(x, 0.18f + j * 0.12f, 0.25f), new Vector3(1.02f, 0.38f, 1.0f), Color.white, Color.white);
+                foam.Box(new Vector3(x + 0.2f, 0.1f, 0.85f), new Vector3(0.6f, 0.3f, 0.5f), Hex("#e6f7ff"), Color.white);
+                if (i % 2 == 0) foam.Box(new Vector3(x - 0.15f, 0.45f + j * 0.15f, 0.1f), new Vector3(0.45f, 0.35f, 0.45f), Color.white, Color.white);
+            }
+            var b = MeshObj("Body", root, body.Build("crestBody"), lit, Vector3.zero, true);
+            var f = MeshObj("Foam", root, foam.Build("crestFoam"), lit, Vector3.zero, true);
+            f.GetComponent<MeshRenderer>().sharedMaterial = lit;
+            return root;
+        }
+
+        void SetCrest(Transform c, float height)
+        {
+            var body = c.GetChild(0); var foam = c.GetChild(1);
+            body.localScale = new Vector3(1, Mathf.Max(0.05f, height), 1);
+            foam.localPosition = new Vector3(0, height - 0.05f + Mathf.Sin(clock * 4f) * 0.06f, 0);
+            foam.localScale = Vector3.one * Mathf.Clamp01(height * 2f);
         }
 
         // ---------------------------------------------------------------- actions
@@ -658,45 +936,54 @@ namespace Cove
             if (f == null || f.t == null || f.kind == FK.Hut || state != GameState.Day) return;
             f.hp--; f.shake = 1f;
             bool st = f.kind == FK.Rock || f.kind == FK.Pebble;
-            var p = f.t.position + Vector3.up * (f.kind == FK.Tree || f.kind == FK.Palm ? 0.9f : 0.3f);
+            bool tree = f.kind == FK.Tree || f.kind == FK.Palm;
+            var p = f.t.position + Vector3.up * (tree ? 0.9f : 0.3f);
             sfx.Chop(st);
-            Bits(p, st ? cStone : (f.kind == FK.Tree || f.kind == FK.Palm ? cLeaf : cWood), 6, 3.5f);
-            if (f.kind == FK.Tree || f.kind == FK.Palm) Bits(p, cTrunk, 3, 3f);
+            Bits(p, st ? cStone : (tree ? cLeaf : cWood), 6, 3.5f);
+            if (tree) Bits(p, cTrunk, 3, 3f);
             shake = Mathf.Max(shake, 0.12f);
             if (f.hp > 0) return;
-            int n = 0; bool isStone = st;
-            switch (f.kind) { case FK.Tree: n = 4; break; case FK.Palm: n = 3; break; case FK.Rock: n = 3; break; case FK.Log: n = 2; break; case FK.Pebble: n = 1; break; case FK.Sapling: n = 1; break; }
-            if (isStone) stone += n; else wood += n;
+            int nw = 0, ns = 0;
+            switch (f.kind) { case FK.Tree: nw = 4; break; case FK.Palm: nw = 3; break; case FK.Rock: ns = 3; break; case FK.Log: nw = 2; break; case FK.Pebble: ns = 1; break; case FK.Sapling: nw = 1; break; case FK.Chest: nw = 3; ns = 3; break; }
+            wood += nw; stone += ns;
             choppedTotal++;
-            for (int i = 0; i < n; i++) Fly(p + Random.insideUnitSphere * 0.3f, isStone ? 1 : 0, i * 0.07f);
-            Float(p + Vector3.up * 0.6f, "+" + n, isStone ? cStoneT : Hex("#ffd27a"));
+            for (int i = 0; i < nw; i++) Fly(p + Random.insideUnitSphere * 0.3f, 0, i * 0.07f);
+            for (int i = 0; i < ns; i++) Fly(p + Random.insideUnitSphere * 0.3f, 1, (nw + i) * 0.07f);
+            Float(p + Vector3.up * 0.6f, nw > 0 && ns > 0 ? "+" + nw + " +" + ns : "+" + (nw + ns), f.kind == FK.Chest ? Hex("#ffd23f") : ns > 0 ? cStoneT : Hex("#ffd27a"));
+            if (f.kind == FK.Chest) Confetti(p);
             Bits(p, st ? cStone : cWood, 10, 5f);
             Ring(f.t.position + Vector3.up * 0.05f, new Color(1, 1, 1, 0.8f), 1.6f);
             RemoveFeature(f);
-            if (!everChopped) { everChopped = true; Hint("build", "DRAG ON THE GROUND TO BUILD A WALL!"); }
-            if (isStone && sel == BT.Wood && wood == 0) sel = BT.Stone;
+            if (!everChopped) { everChopped = true; Hint("select", "NOW TAP WOOD, THEN DRAG TO BUILD"); }
+        }
+
+        public void SelectTool(BT t)
+        {
+            tool = tool == t ? (BT?)null : t;
+            if (t == BT.Wood) woodPunch = 0.8f; else stonePunch = 0.8f;
+            sfx.Pop(4);
+            if (tool != null && !everSelected) { everSelected = true; if (hintKey == "select" || hintKey == "chop") Hint("build", "DRAG ON THE ISLAND TO BUILD A WALL"); }
         }
 
         public bool TryPlace(int x, int z)
         {
-            if (!In(x, z)) return false;
+            if (!In(x, z) || tool == null) return false;
             int key = x * 100 + z;
             if (stroke.Contains(key)) return false;
             stroke.Add(key);
             if (feat[x, z] != null || Top(x, z) >= MaxH) return false;
-            if (sel == BT.Wood && wood <= 0 && stone > 0) sel = BT.Stone;
-            if (sel == BT.Stone && stone <= 0 && wood > 0) sel = BT.Wood;
-            if ((sel == BT.Wood ? wood : stone) <= 0)
+            var t = tool.Value;
+            if ((t == BT.Wood ? wood : stone) <= 0)
             {
-                if (!deniedThisStroke) { sfx.Denied(); woodPunch = stonePunch = 1f; Hint("need", "NO BLOCKS! CHOP TREES AND ROCKS"); deniedThisStroke = true; }
+                if (!deniedThisStroke) { sfx.Denied(); if (t == BT.Wood) woodPunch = 1f; else stonePunch = 1f; Hint("need", "OUT OF " + (t == BT.Wood ? "WOOD" : "STONE") + "! CHOP MORE"); deniedThisStroke = true; }
                 return false;
             }
-            if (sel == BT.Wood) { wood--; shownWood--; } else { stone--; shownStone--; }
-            var b = AddBlock(x, z, sel, true);
+            if (t == BT.Wood) { wood--; shownWood--; } else { stone--; shownStone--; }
+            AddBlock(x, z, t, true);
             combo++; placedTotal++;
             sfx.Place(combo);
-            ghostDirty = true;
-            if (!everBuilt) { everBuilt = true; Hint("dry", "KEEP THE HUT DRY!"); }
+            predDirty = true;
+            if (!everBuilt) { everBuilt = true; Hint("dry", "BLOCK THE WAVE! KEEP THE HUTS DRY"); }
             return true;
         }
 
@@ -811,6 +1098,15 @@ namespace Cove
                     if (d.age > 0.7f) d.t.position = d.start + d.drift * (d.age - 0.7f) * 0.6f + Vector3.down * (d.age - 0.7f) * 0.5f;
                     if (d.age > 3.5f) { Destroy(d.t.gameObject); doomed.RemoveAt(i); }
                 }
+                else if (d.mode == 2)
+                {
+                    // a hut swept away: lifted by the surge, spun, carried off, then sinks
+                    float lift = Mathf.Clamp01(d.age / 0.6f) * 0.5f - Mathf.Max(0, d.age - 2.5f) * 0.8f;
+                    d.t.position = d.start + d.drift * d.age * 1.6f + Vector3.up * (lift + Mathf.Sin(d.age * 4f) * 0.06f);
+                    d.t.rotation = Quaternion.Euler(Mathf.Sin(d.age * 3f) * 12f, d.age * 50f, Mathf.Cos(d.age * 2.6f) * 12f);
+                    if (d.age > 3f) d.t.localScale = Vector3.one * Mathf.Max(0, 1 - (d.age - 3f));
+                    if (d.age > 4f) { Destroy(d.t.gameObject); doomed.RemoveAt(i); }
+                }
                 else
                 {
                     d.t.position = d.start + d.drift * d.age * 0.8f + Vector3.up * (Mathf.Sin(d.age * 3f) * 0.05f + Mathf.Max(0, Wvis - d.start.y) * 0.9f);
@@ -838,80 +1134,62 @@ namespace Cove
             Keys();
             switch (state)
             {
-                case GameState.Title: yaw += dt * 8f; break;
+                case GameState.Title: yaw += dt * 8f; UpdateCrest(false, 0); break;
                 case GameState.Day:
                     dayT -= dt;
                     if (dayT <= 3.05f && Mathf.CeilToInt(dayT) != Mathf.CeilToInt(lastTick) && dayT > 0) sfx.Tick(dayT < 1.05f);
                     lastTick = dayT;
-                    if (dayT <= 0) StartTide();
+                    UpdateCrest(false, 0);
+                    if (dayT <= 0) StartWave();
                     break;
-                case GameState.Tide:
-                    tideT += dt;
-                    float u = Mathf.Clamp01(tideT / 2.4f);
-                    Wvis = Mathf.Lerp(Wfrom, Wto, u * u * (3 - 2 * u));
-                    if (!crested && u >= 1f) Crest();
-                    if (crested && state == GameState.Tide) { heldT += dt; if (heldT > 1.6f) BeginDay(); }
-                    break;
+                case GameState.Tide: UpdateWave(dt); break;
                 case GameState.Over:
-                    overT += dt;
+                    overT += dt; UpdateCrest(false, 0);
                     if (overT > 1.1f) ShowOver(true);
                     break;
             }
-            if (state != GameState.Tide) Wvis = Mathf.MoveTowards(Wvis, W, dt);
-            // visual flood follows the visual level
-            var nf = new bool[N, N];
-            Flood(Wvis, nf);
-            if (state == GameState.Over || hutDoomed) Flood(Wvis, nf);
-            if (!Same(nf, visFlood))
-            {
-                for (int x = 0; x < N; x++) for (int z = 0; z < N; z++)
-                    if (nf[x, z] && !visFlood[x, z] && Top(x, z) > 0)
-                    {
-                        var p = CellPos(x, z, Wvis);
-                        if (Random.value < 0.6f) Bits(p, Hex("#dff7ff"), 3, 3f);
-                        Ring(p + Vector3.up * 0.05f, new Color(1, 1, 1, 0.9f), 1.4f);
-                        sfx.Splash();
-                    }
-                visFlood = nf; BuildWater(waterMesh, visFlood, true);
-            }
-            waterT.position = new Vector3(0, Wvis - 0.1f, 0);
-            waterMat.SetFloat("_Amp", state == GameState.Tide ? Mathf.Lerp(0.06f, 0.16f, Mathf.Sin(Mathf.Clamp01(tideT / 2.4f) * Mathf.PI)) : 0.06f);
-            waterMat.SetFloat("_Surge", state == GameState.Tide ? Mathf.Sin(Mathf.Clamp01(tideT / 2.4f) * Mathf.PI) : 0f);
-            if (state == GameState.Tide && !crested && Random.value < 0.5f) WaveSpray();
-            UpdateGhost();
+            waterMat.SetFloat("_Amp", state == GameState.Tide ? 0.12f : 0.06f);
+            waterMat.SetFloat("_Surge", state == GameState.Tide ? Mathf.Clamp01(1f - waveT / (WaveRun + WaveHold + WaveDrain)) : 0f);
+            UpdatePrediction();
             AnimateWorld(dt);
             UpdateFx(dt);
             UpdateCamera(dt);
             UpdateUI(dt);
         }
 
-        void WaveSpray()
+        void UpdatePrediction()
         {
-            int x = Random.Range(0, N), z = Random.Range(0, N);
-            if (!visFlood[x, z]) return;
-            bool edge = false;
-            for (int d = 0; d < 4; d++) { int ax = x + (d == 0 ? 1 : d == 1 ? -1 : 0), az = z + (d == 2 ? 1 : d == 3 ? -1 : 0); if (In(ax, az) && !visFlood[ax, az]) edge = true; }
-            if (!edge) return;
-            Bits(CellPos(x, z, Wvis), Hex("#e8fbff"), 2, 3.5f);
-        }
-
-        void UpdateGhost()
-        {
-            if (!ghostDirty) { ghostMat.SetColor("_Color", new Color(0.55f, 0.85f, 1f, 0.14f + 0.08f * Mathf.Sin(clock * 5f))); return; }
-            ghostDirty = false;
-            var g = new bool[N, N];
-            if (state == GameState.Day)
+            if (predDirty)
             {
-                Flood(Level(tide + 1), g);
-                Flood(W, flooded);
-                for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) if (flooded[x, z]) g[x, z] = false;
+                predDirty = false;
+                Predict(pred, null, null);
+                var g = new float[N, N];
+                if (state == GameState.Day)
+                    for (int x = 0; x < N; x++) for (int z = 0; z < N; z++)
+                        if (pred[x, z] > Top(x, z) && !sea[x, z]) g[x, z] = pred[x, z] + 0.04f;
+                BuildWater(ghostMesh, g, false, false);
+                ghostT.position = Vector3.zero;
             }
-            ghost = g;
-            BuildWater(ghostMesh, ghost, false);
-            ghostT.position = new Vector3(0, Level(tide + 1) - 0.06f, 0);
+            ghostMat.SetColor("_Color", new Color(0.55f, 0.85f, 1f, 0.16f + 0.1f * Mathf.Sin(clock * 5f)));
+            // warning marks over huts the next wave will reach
+            int k = 0;
+            foreach (var h in huts)
+            {
+                if (h.lost || state != GameState.Day || !HutHit(h, pred)) continue;
+                if (k >= warnMarks.Count)
+                {
+                    var go = new GameObject("Warn"); go.transform.SetParent(fxRoot, false);
+                    var tm = go.AddComponent<TextMeshPro>(); tm.font = font; if (fontOutline) tm.fontSharedMaterial = fontOutline;
+                    tm.text = "!"; tm.fontSize = 14; tm.color = Hex("#ff5a4e"); tm.alignment = TextAlignmentOptions.Center; tm.textWrappingMode = TextWrappingModes.NoWrap;
+                    warnMarks.Add(tm);
+                }
+                var m = warnMarks[k++]; m.gameObject.SetActive(true);
+                m.transform.position = h.t.position + Vector3.up * (1.75f + Mathf.Abs(Mathf.Sin(clock * 6f)) * 0.25f);
+                m.transform.rotation = cam.transform.rotation;
+                m.transform.localScale = Vector3.one * (1f + Mathf.Sin(clock * 10f) * 0.08f);
+            }
+            for (; k < warnMarks.Count; k++) warnMarks[k].gameObject.SetActive(false);
         }
-
-        public bool HutWillFlood() { var g = new bool[N, N]; Flood(Level(tide + 1), g); return g[hx, hz]; }
 
         void AnimateWorld(float dt)
         {
@@ -937,7 +1215,7 @@ namespace Cove
                 if (f != null && f.t)
                 {
                     f.t.localPosition = CellPos(x, z, Top(x, z));
-                    if (f.kind == FK.Log || f.kind == FK.Pebble) f.t.localPosition += Vector3.up * (Mathf.Sin(clock * 3f + x + z) * 0.03f);
+                    if (f.kind == FK.Log || f.kind == FK.Pebble || f.kind == FK.Chest) f.t.localPosition += Vector3.up * (Mathf.Sin(clock * 3f + x + z) * 0.03f);
                     float sh = f.shake; f.shake = Mathf.Max(0, f.shake - dt * 5f);
                     float pop = f.pop; f.pop = Mathf.Max(0, f.pop - dt * 3f);
                     float s = 1f - pop * pop + Mathf.Sin(pop * Mathf.PI) * 0.15f;
@@ -945,52 +1223,40 @@ namespace Cove
                     f.t.localRotation = Quaternion.Euler(Mathf.Sin(clock * 50f) * sh * 6f, 0, Mathf.Cos(clock * 43f) * sh * 6f);
                 }
             }
-            // hut and villagers
-            if (hut != null && hut.t)
+            for (int i = 0; i < huts.Count; i++)
             {
-                if (hutDoomed)
+                var h = huts[i]; if (h.vill == null) continue;
+                bool danger = !h.lost && state == GameState.Day && HutHit(h, pred);
+                for (int j = 0; j < 2; j++)
                 {
-                    var p = hut.t.position;
-                    float floatY = Wvis - 0.25f + Mathf.Sin(clock * 2.4f) * 0.06f;
-                    p.y = Mathf.Lerp(p.y, Mathf.Max(floatY, p.y - 0.01f), dt * 3f);
-                    p += new Vector3(0.35f, 0, -0.25f) * dt * Mathf.Clamp01(overT - 0.3f);
-                    hut.t.position = p;
-                    hut.t.rotation = Quaternion.Euler(Mathf.Sin(clock * 1.7f) * 6f, overT * 14f, Mathf.Cos(clock * 2.1f) * 6f);
-                }
-                for (int i = 0; i < 2; i++)
-                {
-                    var v = villagers[i]; if (!v) continue;
+                    var v = h.vill[j]; if (!v) continue;
                     float hop;
-                    if (state == GameState.Over) hop = Mathf.Abs(Mathf.Sin(clock * 14f + i)) * 0.12f;
-                    else if (state == GameState.Tide && crested) hop = Mathf.Abs(Mathf.Sin(clock * 10f + i * 1.3f)) * 0.25f;
-                    else if (state == GameState.Day && HutWarn) hop = Mathf.Abs(Mathf.Sin(clock * 12f + i)) * 0.08f;
-                    else hop = Mathf.Abs(Mathf.Sin(clock * 3f + i * 1.7f)) * 0.03f;
-                    v.localPosition = new Vector3(i == 0 ? -0.33f : 0.33f, hop, -0.4f);
-                    v.localRotation = Quaternion.Euler(0, Mathf.Sin(clock * 1.3f + i * 2f) * 25f, 0);
+                    if (h.lost) hop = Mathf.Abs(Mathf.Sin(clock * 14f + j)) * 0.12f;
+                    else if (state == GameState.Day && bannerT < 1.6f) hop = Mathf.Abs(Mathf.Sin(clock * 10f + j * 1.3f + i)) * 0.25f;
+                    else if (danger) hop = Mathf.Abs(Mathf.Sin(clock * 12f + j + i)) * 0.1f;
+                    else hop = Mathf.Abs(Mathf.Sin(clock * 3f + j * 1.7f + i)) * 0.03f;
+                    v.localPosition = new Vector3(j == 0 ? -0.33f : 0.33f, hop, -0.4f);
+                    v.localRotation = Quaternion.Euler(0, Mathf.Sin(clock * 1.3f + j * 2f + i) * 25f, danger ? Mathf.Sin(clock * 20f) * 8f : 0);
                 }
             }
         }
-
-        bool hutWarn; float hutWarnT = -1; public bool HutWarn { get { if (clock - hutWarnT > 0.25f) { hutWarn = HutWillFlood(); hutWarnT = clock; } return hutWarn; } }
 
         void UpdateCamera(float dt)
         {
             float asp = cam.aspect; float vf = cam.fieldOfView * Mathf.Deg2Rad;
             float hf = 2f * Mathf.Atan(Mathf.Tan(vf / 2f) * asp);
-            // zoom in as the island shrinks
             float r = 2.5f;
             for (int x = 0; x < N; x++) for (int z = 0; z < N; z++)
-                if (!visFlood[x, z] && Top(x, z) > 0) r = Mathf.Max(r, Mathf.Max(Mathf.Abs(x - C), Mathf.Abs(z - C)));
+                if (!sea[x, z] && Top(x, z) > 0) r = Mathf.Max(r, Mathf.Max(Mathf.Abs(x - C), Mathf.Abs(z - C)));
             if (state == GameState.Title) r = 6f;
             zoomR = Mathf.Lerp(zoomR, r, 1f - Mathf.Exp(-dt * 1.2f));
-            float half = zoomR + 1.5f;
+            float half = zoomR + 1.7f;
             float d = Mathf.Max(half / Mathf.Tan(hf / 2f), (half + 2.2f) / Mathf.Tan(vf / 2f));
-            var target = new Vector3(0, 1.4f + (6f - zoomR) * 0.25f, 0);
+            var target = new Vector3(0, 1.4f, 0);
             var rot = Quaternion.Euler(50f, yaw, 0);
             var pos = target + rot * Vector3.back * d;
             shake = Mathf.Max(0, shake - dt * 1.5f);
             pos += (Vector3)(Random.insideUnitCircle * shake * 0.35f);
-            // keep the island centred a little below the timer
             cam.transform.SetPositionAndRotation(pos, rot);
             cam.transform.position += cam.transform.up * (asp < 1 ? 0.6f : 0.2f);
         }
@@ -1000,8 +1266,9 @@ namespace Cove
         {
             var k = Keyboard.current; if (k == null) return;
             if (k.spaceKey.wasPressedThisFrame) { if (state == GameState.Day) TideNow(); else if (state == GameState.Title) StartGame(); }
-            if (k.digit1Key.wasPressedThisFrame) sel = BT.Wood;
-            if (k.digit2Key.wasPressedThisFrame) sel = BT.Stone;
+            if (k.digit1Key.wasPressedThisFrame) SelectTool(BT.Wood);
+            if (k.digit2Key.wasPressedThisFrame) SelectTool(BT.Stone);
+            if (k.escapeKey.wasPressedThisFrame) tool = null;
             if (k.rKey.wasPressedThisFrame) StartGame();
         }
 
@@ -1020,22 +1287,18 @@ namespace Cove
             mode = Mode.None;
             if (state == GameState.Title) { StartGame(); return; }
             if (state == GameState.Over) { if (overT > 1.4f) StartGame(); return; }
-            if (Over(woodBtn, pos)) { sel = BT.Wood; woodPunch = 0.6f; sfx.Pop(3); return; }
-            if (Over(stoneBtn, pos)) { sel = BT.Stone; stonePunch = 0.6f; sfx.Pop(3); return; }
+            if (Over(woodBtn, pos)) { SelectTool(BT.Wood); return; }
+            if (Over(stoneBtn, pos)) { SelectTool(BT.Stone); return; }
             if (Over(tideBtn, pos)) { TideNow(); return; }
-            if (state != GameState.Day) return;
             var ray = cam.ScreenPointToRay(pos);
-            if (Physics.Raycast(ray, out var hit, 300f))
+            if (state == GameState.Day && Physics.Raycast(ray, out var hit, 300f))
             {
                 var tag = hit.collider.GetComponent<Tag>();
-                if (tag != null && tag.f != null)
-                {
-                    if (tag.f.kind == FK.Hut) { mode = Mode.Build; StartStroke(); lastCell = new Vector2Int(tag.x, tag.z); strokeY = Top(tag.x, tag.z); stroke.Add(tag.x * 100 + tag.z); return; }
-                    mode = Mode.Chop; chopTarget = tag.f; Chop(tag.f); chopTimer = 0.2f; return;
-                }
-                if (tag != null) { mode = Mode.Build; StartStroke(); lastCell = new Vector2Int(tag.x, tag.z); strokeY = Top(tag.x, tag.z); TryPlace(tag.x, tag.z); return; }
+                if (tag != null && tag.f != null && tag.f.kind != FK.Hut) { mode = Mode.Chop; chopTarget = tag.f; Chop(tag.f); chopTimer = 0.2f; return; }
+                if (tag != null && tool != null) { mode = Mode.Build; StartStroke(); lastCell = new Vector2Int(tag.x, tag.z); strokeY = Top(tag.x, tag.z); if (tag.f == null) TryPlace(tag.x, tag.z); else stroke.Add(tag.x * 100 + tag.z); return; }
             }
-            if (PlaneCell(ray, 0f, out var c)) { mode = Mode.Build; StartStroke(); lastCell = c; strokeY = Top(c.x, c.y); TryPlace(c.x, c.y); return; }
+            if (state == GameState.Day && tool != null && PlaneCell(ray, 0f, out var c)) { mode = Mode.Build; StartStroke(); lastCell = c; strokeY = Top(c.x, c.y); TryPlace(c.x, c.y); return; }
+            // no block picked: dragging turns the island
             mode = Mode.Rotate; lastX = pos.x;
         }
 
@@ -1050,17 +1313,6 @@ namespace Cove
             int x = Mathf.RoundToInt(p.x + C), z = Mathf.RoundToInt(p.z + C);
             if (!In(x, z)) return false;
             c = new Vector2Int(x, z); return true;
-        }
-
-        bool CellAt(Vector2 pos, out Vector2Int c)
-        {
-            var ray = cam.ScreenPointToRay(pos);
-            if (Physics.Raycast(ray, out var hit, 300f))
-            {
-                var tag = hit.collider.GetComponent<Tag>();
-                if (tag != null) { c = new Vector2Int(tag.x, tag.z); return true; }
-            }
-            return PlaneCell(ray, 0f, out c);
         }
 
         void OnHold(Vector2 pos, float dt)
@@ -1081,7 +1333,6 @@ namespace Cove
                 case Mode.Build:
                     // a stroke slides over the horizontal plane at the height where it started, so tall walls never hide cells
                     if (!PlaneCell(cam.ScreenPointToRay(pos), strokeY, out var c) || c == lastCell) break;
-                    // walk the cells between the last one and this one
                     int x0 = lastCell.x, z0 = lastCell.y, x1 = c.x, z1 = c.y;
                     int dx = Mathf.Abs(x1 - x0), dz = Mathf.Abs(z1 - z0), sx = x0 < x1 ? 1 : -1, sz = z0 < z1 ? 1 : -1, err = dx - dz;
                     int guard = 0;
@@ -1104,23 +1355,52 @@ namespace Cove
         void ReleaseStroke() { mode = Mode.None; chopTarget = null; }
 
         // ---------------------------------------------------------------- bot
-        static readonly Vector2Int[] RingCells = MakeRing();
-        static Vector2Int[] MakeRing()
+        /// Plans where to stack blocks: follow the water's path back from each hut it reaches and raise the cell it came through.
+        public List<Vector2Int> PlanDefense(int budget)
         {
-            var l = new List<Vector2Int>();
-            for (int i = -2; i <= 2; i++) l.Add(new Vector2Int(hx + i, hz - 2));
-            for (int i = -1; i <= 2; i++) l.Add(new Vector2Int(hx + 2, hz + i));
-            for (int i = 1; i >= -2; i--) l.Add(new Vector2Int(hx + i, hz + 2));
-            for (int i = 1; i >= -1; i--) l.Add(new Vector2Int(hx - 2, hz + i));
-            return l.ToArray();
+            var extra = new int[N, N]; var w = new float[N, N]; var par = new int[N, N];
+            var plan = new List<Vector2Int>();
+            for (int it = 0; it < 60 && plan.Count < budget; it++)
+            {
+                Predict(w, extra, par);
+                Feature hit = null;
+                foreach (var h in huts) if (!h.lost && HutHit(h, w, extra)) { hit = h; break; }
+                if (hit == null) break;
+                int p = par[hit.x, hit.z]; Vector2Int pick = new Vector2Int(-1, -1);
+                int guard = 0;
+                while (p >= 0 && guard++ < 50)
+                {
+                    int px = p / 100, pz = p % 100;
+                    var f = feat[px, pz];
+                    if ((f == null || (f.kind != FK.Hut)) && f == null && Top(px, pz) + extra[px, pz] < MaxH) { pick = new Vector2Int(px, pz); break; }
+                    p = par[px, pz];
+                }
+                if (pick.x < 0) break;
+                extra[pick.x, pick.y]++; plan.Add(pick);
+            }
+            return plan;
         }
 
-        public int RingNeed(int k)
+        bool HitsColumn(Vector3 world, int x, int z, Feature f)
         {
-            int target = Mathf.CeilToInt(Level(k) + 0.001f), need = 0;
-            foreach (var c in RingCells) need += Mathf.Max(0, target - Top(c.x, c.y));
-            return need;
+            var sp = cam.WorldToScreenPoint(world);
+            if (sp.z < 0 || sp.x < 0 || sp.y < 0 || sp.x > Screen.width || sp.y > Screen.height * 0.8f || sp.y < Screen.height * 0.2f) return false;
+            if (!Physics.Raycast(cam.ScreenPointToRay(sp), out var hit, 300f)) return false;
+            var tag = hit.collider.GetComponent<Tag>(); if (tag == null) return false;
+            if (f != null) return tag.f == f;
+            return tag.f == null && tag.x == x && tag.z == z && hit.normal.y > 0.5f;
         }
+
+        void BotRotate()
+        {
+            float y = Screen.height * 0.75f, x0 = Screen.width * 0.25f, x1 = Screen.width * 0.6f;
+            if (tool != null) TapUI(tool == BT.Wood ? woodBtn : stoneBtn);
+            botQ.Enqueue(new BotStep { screenFixed = true, screen = new Vector2(x0, y), down = false, wait = 0.1f });
+            for (int i = 0; i <= 8; i++) botQ.Enqueue(new BotStep { screenFixed = true, screen = new Vector2(Mathf.Lerp(x0, x1, i / 8f), y), down = true, wait = 0.03f });
+            botQ.Enqueue(new BotStep { screenFixed = true, screen = new Vector2(x1, y), down = false, wait = 0.2f });
+        }
+
+        void TapUI(Image img) { var sp = RectTransformUtility.WorldToScreenPoint(null, img.rectTransform.position); Tap(sp, 0.12f); }
 
         void BotUpdate(float dt)
         {
@@ -1140,15 +1420,49 @@ namespace Cove
                 case GameState.Tide: return;
             }
             int blocks = wood + stone;
-            int need1 = RingNeed(tide + 1), need2 = RingNeed(tide + 2);
-            // repair cracked wood on the ring? not needed: just build
-            foreach (var c in RingCells) { var rf = feat[c.x, c.y]; if (rf != null && rf.kind != FK.Hut && HitsColumn(rf.t.position + Vector3.up * 0.3f, c.x, c.y, rf)) { ChopFeature(rf); return; } }
-            if (need1 > 0 && blocks > 0) { BuildRingStroke(tide + 1); return; }
+            var plan = PlanDefense(blocks);
+            var full = PlanDefense(99);
+            int need = full.Count;
+            // build when there is a plan we can afford a part of; otherwise gather
+            if (plan.Count > 0 && (blocks >= need || blocks >= 6 || dayT < 7f))
+            {
+                // pick the block: stone for the front, wood otherwise
+                BT want = wood >= plan.Count || stone == 0 ? BT.Wood : BT.Stone;
+                if (tool != want) { TapUI(want == BT.Wood ? woodBtn : stoneBtn); return; }
+                // place on the first visible planned cell, then continue as a stroke over neighbours in the plan
+                Vector2Int first = new Vector2Int(-1, -1);
+                foreach (var c in plan) if (HitsColumn(CellPos(c.x, c.y, Top(c.x, c.y) - 0.02f), c.x, c.y, null)) { first = c; break; }
+                if (first.x < 0) { BotRotate(); return; }
+                int lv = Top(first.x, first.y);
+                var stroke2 = new List<Vector2Int> { first };
+                var cur = first;
+                for (int g = 0; g < 8; g++)
+                {
+                    bool found = false;
+                    foreach (var c in plan)
+                        if (!stroke2.Contains(c) && Top(c.x, c.y) == lv && Mathf.Abs(c.x - cur.x) + Mathf.Abs(c.y - cur.y) == 1) { stroke2.Add(c); cur = c; found = true; break; }
+                    if (!found) break;
+                }
+                stroke2 = stroke2.GetRange(0, Mathf.Min(stroke2.Count, tool == BT.Wood ? wood : stone));
+                if (stroke2.Count == 0) { TapUI(tool == BT.Wood ? stoneBtn : woodBtn); return; }
+                var p0 = CellPos(first.x, first.y, lv - 0.02f);
+                botQ.Enqueue(new BotStep { world = p0, down = false, wait = 0.2f });
+                botQ.Enqueue(new BotStep { world = p0, down = true, wait = 0.12f });
+                for (int i = 1; i < stroke2.Count; i++)
+                {
+                    var a = CellPos(stroke2[i - 1].x, stroke2[i - 1].y, lv - 0.02f); var b = CellPos(stroke2[i].x, stroke2[i].y, lv - 0.02f);
+                    botQ.Enqueue(new BotStep { world = Vector3.Lerp(a, b, 0.5f), down = true, wait = 0.06f });
+                    botQ.Enqueue(new BotStep { world = b, down = true, wait = 0.1f });
+                }
+                var last = stroke2[stroke2.Count - 1];
+                botQ.Enqueue(new BotStep { world = CellPos(last.x, last.y, lv - 0.02f), down = false, wait = 0.2f });
+                return;
+            }
             var f = NearestFeature();
-            if (f != null && (blocks < need2 + 4 || need1 > 0)) { ChopFeature(f); return; }
-            if (f == null && blocks == 0 && AnyFeature()) { BotRotate(); return; }
-            if (need2 > 0 && blocks > 0) { BuildRingStroke(tide + 2); return; }
-            if (botSkip && dayT > 1f && dayLen - dayT > 2f && !HutWarn) { var sp = RectTransformUtility.WorldToScreenPoint(null, tideBtn.rectTransform.position); Tap(sp, 0.5f); }
+            if (f != null && (blocks < need + 3 || blocks < 14)) { ChopFeature(f); return; }
+            if (f == null && AnyFeature() && blocks < need) { BotRotate(); return; }
+            if (botSkip && dayT > 1f && dayLen - dayT > 3f && need == 0) { TapUI(tideBtn); return; }
+            if (need > 0 && blocks > 0) { return; }
         }
 
         void Tap(Vector2 sp, float hold)
@@ -1158,23 +1472,7 @@ namespace Cove
             botQ.Enqueue(new BotStep { screenFixed = true, screen = sp, down = false, wait = 0.2f });
         }
 
-        bool HitsColumn(Vector3 world, int x, int z, Feature f)
-        {
-            var sp = cam.WorldToScreenPoint(world);
-            if (sp.z < 0 || sp.x < 0 || sp.y < 0 || sp.x > Screen.width || sp.y > Screen.height * 0.8f || sp.y < Screen.height * 0.2f) return false;
-            if (!Physics.Raycast(cam.ScreenPointToRay(sp), out var hit, 300f)) return false;
-            var tag = hit.collider.GetComponent<Tag>(); if (tag == null) return false;
-            if (f != null) return tag.f == f;
-            return tag.f == null && tag.x == x && tag.z == z && hit.normal.y > 0.5f;
-        }
-
-        void BotRotate()
-        {
-            float y = Screen.height * 0.9f, x0 = Screen.width * 0.3f, x1 = Screen.width * 0.7f;
-            botQ.Enqueue(new BotStep { screenFixed = true, screen = new Vector2(x0, y), down = false, wait = 0.1f });
-            for (int i = 0; i <= 8; i++) botQ.Enqueue(new BotStep { screenFixed = true, screen = new Vector2(Mathf.Lerp(x0, x1, i / 8f), y), down = true, wait = 0.03f });
-            botQ.Enqueue(new BotStep { screenFixed = true, screen = new Vector2(x1, y), down = false, wait = 0.2f });
-        }
+        bool AnyFeature() { for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { var f = feat[x, z]; if (f != null && f.kind != FK.Hut && f.kind != FK.Sapling) return true; } return false; }
 
         Feature NearestFeature()
         {
@@ -1182,15 +1480,12 @@ namespace Cove
             for (int x = 0; x < N; x++) for (int z = 0; z < N; z++)
             {
                 var f = feat[x, z]; if (f == null || f.kind == FK.Hut || f.kind == FK.Sapling || !f.t) continue;
-                float d = Mathf.Abs(x - hx) + Mathf.Abs(z - hz) + (f.kind == FK.Log || f.kind == FK.Pebble ? -1.5f : 0) + (flooded[x, z] ? 99 : 0);
-                // prefer what the next tide will take
-                if (ghost[x, z]) d -= 3f;
+                float d = Mathf.Abs(x - C) + Mathf.Abs(z - C) + (f.kind == FK.Log || f.kind == FK.Pebble ? -1.5f : 0) + (f.kind == FK.Chest ? -4f : 0);
+                if (pred[x, z] > Top(x, z)) d -= 3f;
                 if (d < bd && HitsColumn(f.t.position + Vector3.up * (f.kind == FK.Tree || f.kind == FK.Palm ? 0.8f : 0.3f), x, z, f)) { bd = d; best = f; }
             }
             return best;
         }
-
-        bool AnyFeature() { for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { var f = feat[x, z]; if (f != null && f.kind != FK.Hut && f.kind != FK.Sapling) return true; } return false; }
 
         void ChopFeature(Feature f)
         {
@@ -1198,44 +1493,6 @@ namespace Cove
             botQ.Enqueue(new BotStep { world = p, down = false, wait = 0.25f });
             botQ.Enqueue(new BotStep { world = p, down = true, wait = 0.2f * f.hp + 0.1f });
             botQ.Enqueue(new BotStep { world = p, down = false, wait = 0.15f });
-        }
-
-        void BuildRingStroke(int k)
-        {
-            int target = Mathf.CeilToInt(Level(k) + 0.001f);
-            int n = RingCells.Length, start = -1;
-            int lowest = 99;
-            foreach (var c in RingCells) if (feat[c.x, c.y] == null && Top(c.x, c.y) < target) lowest = Mathf.Min(lowest, Top(c.x, c.y));
-            if (lowest == 99) return;
-            // the run of ring cells at the lowest height, starting where the run begins
-            for (int i = 0; i < n; i++)
-            {
-                var c = RingCells[i]; var prev = RingCells[(i + n - 1) % n];
-                if (Top(c.x, c.y) == lowest && Top(prev.x, prev.y) != lowest) { start = i; break; }
-            }
-            if (start < 0) start = 0;
-            var cells = new List<Vector2Int>();
-            for (int j = 0; j < n; j++)
-            {
-                var c = RingCells[(start + j) % n];
-                bool ok = Top(c.x, c.y) == lowest && Top(c.x, c.y) < target && feat[c.x, c.y] == null;
-                if (ok && cells.Count == 0 && !HitsColumn(CellPos(c.x, c.y, lowest - 0.02f), c.x, c.y, null)) ok = false;
-                if (!ok) { if (cells.Count > 0) break; else continue; }
-                cells.Add(c);
-                if (cells.Count >= wood + stone) break;
-            }
-            if (cells.Count == 0) { BotRotate(); return; }
-            var first = CellPos(cells[0].x, cells[0].y, Top(cells[0].x, cells[0].y) + 0.02f);
-            botQ.Enqueue(new BotStep { world = first, down = false, wait = 0.2f });
-            botQ.Enqueue(new BotStep { world = first, down = true, wait = 0.1f });
-            for (int i = 1; i < cells.Count; i++)
-            {
-                var a = CellPos(cells[i - 1].x, cells[i - 1].y, lowest + 0.02f);
-                var b = CellPos(cells[i].x, cells[i].y, lowest + 0.02f);
-                botQ.Enqueue(new BotStep { world = Vector3.Lerp(a, b, 0.5f), down = true, wait = 0.06f });
-                botQ.Enqueue(new BotStep { world = b, down = true, wait = 0.08f });
-            }
-            botQ.Enqueue(new BotStep { world = CellPos(cells[cells.Count - 1].x, cells[cells.Count - 1].y, lowest + 0.02f), down = false, wait = 0.2f });
         }
 
         // ---------------------------------------------------------------- UI
@@ -1251,23 +1508,25 @@ namespace Cove
             var white = Color.white; var ink = Hex("#14324a");
             var top = new Vector2(0.5f, 1f); var bottom = new Vector2(0.5f, 0f);
 
-            tideLbl = UIKit.Text("Tide", uiRoot, "TIDE 0", 76, white, new Vector2(0, 1), new Vector2(190, -105), new Vector2(360, 100), true, TextAlignmentOptions.Left);
-            bestLbl = UIKit.Text("Best", uiRoot, "BEST 0", 40, Hex("#fff3c4"), new Vector2(0, 1), new Vector2(190, -170), new Vector2(360, 60), true, TextAlignmentOptions.Left);
+            tideLbl = UIKit.Text("Tide", uiRoot, "WAVE 1", 76, white, new Vector2(0, 1), new Vector2(190, -105), new Vector2(360, 100), true, TextAlignmentOptions.Left);
+            bestLbl = UIKit.Text("Best", uiRoot, "SAVED 0", 40, Hex("#fff3c4"), new Vector2(0, 1), new Vector2(190, -170), new Vector2(360, 60), true, TextAlignmentOptions.Left);
 
             var pill = UIKit.Img("TimerPill", uiRoot, UIKit.Rounded, new Color(0.06f, 0.2f, 0.32f, 0.55f), top, new Vector2(170, -110), new Vector2(560, 104));
             timerFill = UIKit.Img("Fill", pill.transform, UIKit.Rounded, Hex("#4fd1ff"), new Vector2(0, 0.5f), new Vector2(0, 0), new Vector2(540, 84));
             timerFill.rectTransform.pivot = new Vector2(0, 0.5f); timerFill.rectTransform.anchoredPosition = new Vector2(10, 0);
-            timerLbl = UIKit.Text("TimerLbl", pill.transform, "TIDE IN 20", 54, white, new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(540, 90));
-            hutLbl = UIKit.Text("HutLbl", uiRoot, "HUT SAFE", 54, Hex("#9dff8a"), top, new Vector2(170, -200), new Vector2(560, 60));
+            timerLbl = UIKit.Text("TimerLbl", pill.transform, "WAVE IN 20", 54, white, new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(540, 90));
+            hutLbl = UIKit.Text("HutLbl", uiRoot, "ALL HUTS SAFE", 54, Hex("#9dff8a"), top, new Vector2(170, -200), new Vector2(560, 60));
 
             hintLbl = UIKit.Text("Hint", uiRoot, "", 50, white, bottom, new Vector2(0, 380), new Vector2(1000, 80));
             bannerLbl = UIKit.Text("Banner", uiRoot, "", 120, Hex("#fff36b"), new Vector2(0.5f, 0.5f), new Vector2(0, 380), new Vector2(1060, 160));
             bannerRt = bannerLbl.rectTransform;
 
-            woodBtn = Button("WoodBtn", new Vector2(-330, 170), Hex("#c98a4b"), "WOOD", out woodCnt, out woodIcon, cWood);
-            stoneBtn = Button("StoneBtn", new Vector2(-20, 170), Hex("#8c96a6"), "STONE", out stoneCnt, out stoneIcon, cStone);
+            woodGlow = UIKit.Img("WoodGlow", uiRoot, UIKit.Rounded, Hex("#fff36b"), new Vector2(0.5f, 0f), new Vector2(-330, 170), new Vector2(316, 196));
+            stoneGlow = UIKit.Img("StoneGlow", uiRoot, UIKit.Rounded, Hex("#fff36b"), new Vector2(0.5f, 0f), new Vector2(-20, 170), new Vector2(316, 196));
+            woodBtn = Button("WoodBtn", new Vector2(-330, 170), Hex("#c98a4b"), "WOOD", out woodCnt, out woodIcon, cWood, out woodCap);
+            stoneBtn = Button("StoneBtn", new Vector2(-20, 170), Hex("#8c96a6"), "STONE", out stoneCnt, out stoneIcon, cStone, out stoneCap);
             tideBtn = UIKit.Img("TideBtn", uiRoot, UIKit.Rounded, Hex("#2b8fe0"), bottom, new Vector2(320, 170), new Vector2(280, 170));
-            tideBtnLbl = UIKit.Text("TideBtnLbl", tideBtn.transform, "TIDE\nNOW", 52, white, new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(260, 150));
+            tideBtnLbl = UIKit.Text("TideBtnLbl", tideBtn.transform, "WAVE\nNOW", 52, white, new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(260, 150));
             tideBtnLbl.lineSpacing = -18;
 
             // title
@@ -1276,17 +1535,17 @@ namespace Cove
             dim = UIKit.Img("Dim", titleGroup, UIKit.VGrad, new Color(0.02f, 0.12f, 0.25f, 0.55f), new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(1080, 1920));
             UIKit.Stretch(dim.rectTransform); dim.rectTransform.localScale = new Vector3(1, -1, 1);
             titleLbl = UIKit.Text("Logo", titleGroup, "CUBE COVE", 170, Hex("#fff36b"), top, new Vector2(0, -330), new Vector2(1060, 220));
-            subLbl = UIKit.Text("Sub", titleGroup, "Chop. Build. Keep the hut dry!", 54, white, top, new Vector2(0, -470), new Vector2(1060, 80));
+            subLbl = UIKit.Text("Sub", titleGroup, "Chop. Build. Save the village!", 54, white, top, new Vector2(0, -470), new Vector2(1060, 80));
             tapLbl = UIKit.Text("Tap", titleGroup, "TAP TO PLAY", 72, white, bottom, new Vector2(0, 360), new Vector2(1000, 110));
 
             // game over
             overGroup = UIKit.Rect("Over", uiRoot, new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(1080, 1920));
             UIKit.Stretch(overGroup);
-            overPanel = UIKit.Img("Panel", overGroup, UIKit.Rounded, new Color(0.05f, 0.18f, 0.3f, 0.82f), new Vector2(0.5f, 0.5f), new Vector2(0, 80), new Vector2(820, 600));
+            overPanel = UIKit.Img("Panel", overGroup, UIKit.Rounded, new Color(0.05f, 0.18f, 0.3f, 0.82f), new Vector2(0.5f, 0.5f), new Vector2(0, 80), new Vector2(860, 680));
             overTitle = UIKit.Text("OverTitle", overPanel.transform, "FLOODED!", 130, Hex("#ff8a7a"), new Vector2(0.5f, 1f), new Vector2(0, -110), new Vector2(800, 160));
-            overBody = UIKit.Text("OverBody", overPanel.transform, "", 66, white, new Vector2(0.5f, 0.5f), new Vector2(0, -10), new Vector2(800, 200));
+            overBody = UIKit.Text("OverBody", overPanel.transform, "", 58, white, new Vector2(0.5f, 0.5f), new Vector2(0, -10), new Vector2(820, 260));
             overBody.lineSpacing = 10;
-            overTap = UIKit.Text("OverTap", overPanel.transform, "TAP TO BUILD AGAIN", 54, Hex("#fff36b"), new Vector2(0.5f, 0f), new Vector2(0, 90), new Vector2(800, 80));
+            overTap = UIKit.Text("OverTap", overPanel.transform, "TAP TO PLAY AGAIN", 54, Hex("#fff36b"), new Vector2(0.5f, 0f), new Vector2(0, 90), new Vector2(800, 80));
 
             var cgo2 = new GameObject("BotCursor", typeof(RectTransform)); cgo2.transform.SetParent(uiRoot, false);
             cursorRing = UIKit.Img("Ring", cgo2.transform, UIKit.Ring, new Color(1, 1, 1, 0.9f), new Vector2(0.5f, 0.5f), Vector2.zero, new Vector2(110, 110));
@@ -1295,14 +1554,14 @@ namespace Cove
             ShowOver(false);
         }
 
-        Image Button(string name, Vector2 pos, Color c, string caption, out TextMeshProUGUI count, out RectTransform icon, Color iconCol)
+        Image Button(string name, Vector2 pos, Color c, string caption, out TextMeshProUGUI count, out RectTransform icon, Color iconCol, out TextMeshProUGUI cap)
         {
             var b = UIKit.Img(name, uiRoot, UIKit.Rounded, c, new Vector2(0.5f, 0f), pos, new Vector2(290, 170));
             var ic = UIKit.Img("Icon", b.transform, UIKit.Rounded, Tint(iconCol, 0.12f), new Vector2(0.5f, 0.5f), new Vector2(-72, 18), new Vector2(84, 84));
             UIKit.Img("IconTop", ic.transform, UIKit.Rounded, Tint(iconCol, 0.25f), new Vector2(0.5f, 1f), new Vector2(0, -16), new Vector2(84, 30));
             icon = ic.rectTransform;
             count = UIKit.Text("Count", b.transform, "0", 78, Color.white, new Vector2(0.5f, 0.5f), new Vector2(50, 18), new Vector2(150, 100));
-            UIKit.Text("Caption", b.transform, caption, 36, new Color(1, 1, 1, 0.92f), new Vector2(0.5f, 0f), new Vector2(0, 34), new Vector2(270, 50));
+            cap = UIKit.Text("Caption", b.transform, caption, 36, new Color(1, 1, 1, 0.92f), new Vector2(0.5f, 0f), new Vector2(0, 34), new Vector2(270, 50));
             return b;
         }
 
@@ -1311,52 +1570,56 @@ namespace Cove
 
         void Hint(string key, string text) { hintKey = key; hintLbl.text = text; hintT = 0; }
 
+
         void UpdateUI(float dt)
         {
             scaler.matchWidthOrHeight = Screen.width > Screen.height ? 1f : 0f;
             bool playing = state == GameState.Day || state == GameState.Tide;
             tideLbl.gameObject.SetActive(state != GameState.Title); bestLbl.gameObject.SetActive(state != GameState.Title);
             timerLbl.transform.parent.gameObject.SetActive(playing); hutLbl.gameObject.SetActive(state == GameState.Day);
-            woodBtn.gameObject.SetActive(state != GameState.Title); stoneBtn.gameObject.SetActive(state != GameState.Title); tideBtn.gameObject.SetActive(state != GameState.Title);
-            tideLbl.text = "TIDE " + Mathf.Max(1, state == GameState.Over ? tide : tide + (state == GameState.Tide && crested ? 0 : 1));
-            bestLbl.text = "BEST " + best;
+            bool hud = state != GameState.Title;
+            woodBtn.gameObject.SetActive(hud); stoneBtn.gameObject.SetActive(hud); tideBtn.gameObject.SetActive(hud);
+            woodGlow.gameObject.SetActive(hud && tool == BT.Wood); stoneGlow.gameObject.SetActive(hud && tool == BT.Stone);
+            tideLbl.text = "WAVE " + Mathf.Max(1, state == GameState.Over ? wave : wave + 1);
+            bestLbl.text = "SAVED " + saved + "   BEST " + best;
             if (state == GameState.Day)
             {
-                timerLbl.text = "TIDE IN " + Mathf.CeilToInt(Mathf.Max(0, dayT));
+                timerLbl.text = "WAVE IN " + Mathf.CeilToInt(Mathf.Max(0, dayT));
                 timerFill.rectTransform.sizeDelta = new Vector2(540f * Mathf.Clamp01(dayT / dayLen), 84);
                 timerFill.color = dayT < 4f ? Color.Lerp(Hex("#ff6a5a"), Hex("#ffb35a"), Mathf.PingPong(clock * 4f, 1)) : Hex("#4fd1ff");
-                bool warn = HutWarn;
-                hutLbl.text = warn ? "HUT WILL FLOOD!" : "HUT SAFE";
-                hutLbl.color = warn ? Color.Lerp(Hex("#ff6a5a"), Color.white, Mathf.PingPong(clock * 3f, 1) * 0.4f) : Hex("#9dff8a");
-                hutLbl.rectTransform.localScale = Vector3.one * (warn ? 1f + Mathf.Sin(clock * 8f) * 0.05f : 1f);
+                int danger = HutsInDanger();
+                hutLbl.text = danger == 0 ? "ALL HUTS SAFE" : danger == 1 ? "1 HUT IN DANGER!" : danger + " HUTS IN DANGER!";
+                hutLbl.color = danger > 0 ? Color.Lerp(Hex("#ff6a5a"), Color.white, Mathf.PingPong(clock * 3f, 1) * 0.4f) : Hex("#9dff8a");
+                hutLbl.rectTransform.localScale = Vector3.one * (danger > 0 ? 1f + Mathf.Sin(clock * 8f) * 0.05f : 1f);
             }
             else if (state == GameState.Tide)
             {
-                timerLbl.text = crested ? "HELD!" : "HERE IT COMES!";
-                timerFill.rectTransform.sizeDelta = new Vector2(540f * Mathf.Clamp01(tideT / 2.4f), 84);
+                timerLbl.text = waveT < WaveRun ? "HERE IT COMES!" : "WAVE " + (wave + 1) + " DONE";
+                timerFill.rectTransform.sizeDelta = new Vector2(540f * Mathf.Clamp01(waveT / WaveRun), 84);
                 timerFill.color = Hex("#2b8fe0");
             }
-            // counters
             if (flyers.Count == 0) { shownWood = wood; shownStone = stone; }
             woodCnt.text = Mathf.Max(0, shownWood).ToString(); stoneCnt.text = Mathf.Max(0, shownStone).ToString();
             woodPunch = Mathf.Max(0, woodPunch - dt * 4f); stonePunch = Mathf.Max(0, stonePunch - dt * 4f);
-            woodBtn.rectTransform.localScale = Vector3.one * (1f + woodPunch * 0.12f + (sel == BT.Wood ? 0.04f : 0));
-            stoneBtn.rectTransform.localScale = Vector3.one * (1f + stonePunch * 0.12f + (sel == BT.Stone ? 0.04f : 0));
-            woodBtn.color = sel == BT.Wood ? Hex("#e09a52") : Hex("#8a6a4c");
-            stoneBtn.color = sel == BT.Stone ? Hex("#a2adbf") : Hex("#6b7380");
+            float wsel = tool == BT.Wood ? 1 : 0, ssel = tool == BT.Stone ? 1 : 0;
+            woodBtn.rectTransform.localScale = Vector3.one * (1f + woodPunch * 0.12f + wsel * 0.06f);
+            stoneBtn.rectTransform.localScale = Vector3.one * (1f + stonePunch * 0.12f + ssel * 0.06f);
+            woodGlow.rectTransform.localScale = woodBtn.rectTransform.localScale * (1f + Mathf.Sin(clock * 6f) * 0.015f);
+            stoneGlow.rectTransform.localScale = stoneBtn.rectTransform.localScale * (1f + Mathf.Sin(clock * 6f) * 0.015f);
+            woodBtn.color = tool == BT.Wood ? Hex("#e89c4f") : Hex("#8a6a4c");
+            stoneBtn.color = tool == BT.Stone ? Hex("#a7b3c6") : Hex("#6b7380");
+            woodCap.text = tool == BT.Wood ? "BUILDING" : "WOOD"; stoneCap.text = tool == BT.Stone ? "BUILDING" : "STONE";
             tideBtn.color = state == GameState.Day ? Hex("#2b8fe0") : Hex("#4a6a85");
-            // hint
             hintT += dt;
-            hintLbl.alpha = string.IsNullOrEmpty(hintLbl.text) ? 0 : Mathf.Clamp01(hintT * 4f) * (hintT > 6f ? Mathf.Clamp01(7f - hintT) : 1f);
+            hintLbl.alpha = string.IsNullOrEmpty(hintLbl.text) ? 0 : Mathf.Clamp01(hintT * 4f) * (hintT > 7f ? Mathf.Clamp01(8f - hintT) : 1f);
             hintLbl.rectTransform.localScale = Vector3.one * (1f + Mathf.Sin(clock * 5f) * 0.03f);
-            // banner
             bannerT += dt;
-            bannerLbl.gameObject.SetActive(bannerT < 1.6f);
-            if (bannerT < 1.6f)
+            bannerLbl.gameObject.SetActive(bannerT < 1.8f);
+            if (bannerT < 1.8f)
             {
-                float s = bannerT < 0.2f ? Mathf.Lerp(0.2f, 1.2f, bannerT / 0.2f) : Mathf.Lerp(1.2f, 1f, Mathf.Clamp01((bannerT - 0.2f) * 5f));
-                bannerRt.localScale = Vector3.one * s;
-                bannerLbl.alpha = Mathf.Clamp01((1.6f - bannerT) * 3f);
+                float s = bannerT < 0.2f ? Mathf.Lerp(0.2f, 1.15f, bannerT / 0.2f) : Mathf.Lerp(1.15f, 1f, Mathf.Clamp01((bannerT - 0.2f) * 5f));
+                bannerRt.localScale = Vector3.one * s * 0.85f;
+                bannerLbl.alpha = Mathf.Clamp01((1.8f - bannerT) * 3f);
             }
             if (state == GameState.Title) { tapLbl.rectTransform.localScale = Vector3.one * (1f + Mathf.Sin(clock * 4f) * 0.06f); titleLbl.rectTransform.localRotation = Quaternion.Euler(0, 0, Mathf.Sin(clock * 1.5f) * 2f); }
             if (state == GameState.Over && overGroup.gameObject.activeSelf)
@@ -1365,7 +1628,6 @@ namespace Cove
                 overPanel.rectTransform.localScale = Vector3.one * Mathf.Lerp(0.6f, 1f, u * (2 - u));
                 overTap.alpha = overT > 1.4f ? 0.6f + 0.4f * Mathf.Sin(clock * 5f) : 0;
             }
-            // bot cursor
             var cur = cursorImg.transform.parent as RectTransform;
             bool showCur = bot && botCursor && state != GameState.Title;
             cur.gameObject.SetActive(showCur);
@@ -1380,16 +1642,15 @@ namespace Cove
         }
 
         // ---------------------------------------------------------------- test hooks
-        public bool TryPlaceFresh(int x, int z) { StartStroke(); return TryPlace(x, z); }
+        public bool TryPlaceFresh(int x, int z) { if (tool == null) tool = BT.Wood; StartStroke(); return TryPlace(x, z); }
         public void Give(int w, int s) { wood += w; stone += s; shownWood = wood; shownStone = stone; }
         public string StateLine()
         {
-            int flood = 0; for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) if (flooded[x, z]) flood++;
             int feats = 0; for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) if (feat[x, z] != null) feats++;
-            string ring = ""; foreach (var c in RingCells) ring += Top(c.x, c.y);
-            return state + " tide=" + tide + " W=" + W.ToString("0.00") + " next=" + Level(tide + 1).ToString("0.00") + " day=" + dayT.ToString("0.0") +
-                " wood=" + wood + " stone=" + stone + " placed=" + placedTotal + " chopped=" + choppedTotal + " flooded=" + flood + " feats=" + feats +
-                " hutWillFlood=" + HutWillFlood() + " ring=" + ring + " need1=" + RingNeed(tide + 1) + " best=" + best + " clock=" + clock.ToString("0.0");
+            string hs = ""; foreach (var h in huts) hs += (h.lost ? "x" : HutHit(h, pred) ? "!" : "o") + "(" + h.x + "," + h.z + "@" + Top(h.x, h.z) + ")";
+            return state + " wave=" + (wave + 1) + " H=" + H.ToString("0.00") + " dir=" + DirName(dir) + (dir2 != Vector2Int.zero ? "+" + DirName(dir2) : "") +
+                " day=" + dayT.ToString("0.0") + " wood=" + wood + " stone=" + stone + " tool=" + (tool?.ToString() ?? "none") + " placed=" + placedTotal +
+                " chopped=" + choppedTotal + " feats=" + feats + " huts=" + hs + " saved=" + saved + " need=" + PlanDefense(99).Count + " best=" + best + " clock=" + clock.ToString("0.0");
         }
     }
 }

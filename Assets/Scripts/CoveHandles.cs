@@ -21,11 +21,14 @@ namespace Cove
         [SaturaHandle("State line")]
         public static string State() => G.StateLine();
 
-        [SaturaHandle("Calls the tide now")]
+        [SaturaHandle("Calls the wave now")]
         public static string TideNow() { G.TideNow(); return G.StateLine(); }
 
         [SaturaHandle("Gives wood and stone")]
         public static string Give(int w, int s) { G.Give(w, s); return G.StateLine(); }
+
+        [SaturaHandle("Selects a tool: Wood, Stone or none")]
+        public static string Tool(string t) { G.tool = t == "Wood" ? BT.Wood : t == "Stone" ? BT.Stone : (BT?)null; return G.StateLine(); }
 
         [SaturaHandle("Places a block on column x,z (fresh stroke)")]
         public static string Place(int x, int z) { var ok = G.TryPlaceFresh(x, z); return ok + " " + G.StateLine(); }
