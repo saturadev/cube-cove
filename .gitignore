@@ -1,0 +1,35 @@
+# Unity
+/[Ll]ibrary/
+/[Tt]emp/
+/[Oo]bj/
+/[Bb]uild/
+/[Bb]uilds/
+/[Ll]ogs/
+/[Uu]ser[Ss]ettings/
+/_web/
+*.csproj
+*.sln
+*.sln.*
+*.slnx
+*.unityproj
+*.pidb
+*.booproj
+*.suo
+*.user
+*.userprefs
+.vs/
+.vscode/
+.idea/
+.DS_Store
+# Satura Space and agent files
+.sspace/
+.mcp.json
+.claude/
+.cursor/
+.satura-browser/
+CLAUDE.md
+AGENTS.md
+Assets/csc.rsp
+Assets/csc.rsp.meta
+Packages/com.saturaspace.*/
+ClipToGame/
