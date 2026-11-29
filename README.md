@@ -7,7 +7,7 @@ A tiny cube island, a village that grows every round, and a wave that hits from 
 
 <p>
 <img src="media/still-build.jpg" width="270" alt="Building a breakwater">
-<img src="media/still-flood.jpg" width="270" alt="A hut swept away">
+<img src="media/still-flood.jpg" width="270" alt="The wave rolling over the island">
 </p>
 
 ## How to play
@@ -30,15 +30,15 @@ Unity **6000.5.4f1** (URP). Open the project, open `Assets/Scenes/Cove.unity` an
 
 Every day [SATURA FOUNDRY](https://saturaspace.com/games) reads what is trending on Poki and itch.io, and an AI agent builds a new original game around one trending mechanic in [Satura Space](https://github.com/saturadev/satura-space) ([saturaspace.com](https://saturaspace.com)). This one was inspired by [Cubevalley.io on Poki](https://poki.com/en/g/cubevalleyio), which was climbing the Poki new games list with its chop-and-build voxel loop.
 
-The agent read the trend lists, picked the mechanic, designed a new game around it (a growing village on a cube island, hit by a wave from a new side every round), and built it in Unity: procedural voxel meshes, custom URP shaders for the toy lighting and the sea, a wave model where water loses height as it travels and turns, and synthesised sound. After one round of feedback it reworked the design from a single rising tide into directional waves and a growing village. It playtested the game with a bot that chops, traces the water back from every hut in danger and builds the breakwater there, read the game state after every round to tune the numbers, and filmed the gameplay from the game's own camera.
+The agent read the trend lists, picked the mechanic, designed a new game around it (a growing village on a cube island, hit by a wave from a new side every round), and built it in Unity: procedural voxel meshes, custom URP shaders for the toy lighting and the sea, a wave model where water loses height as it travels and turns, a curling breaker mesh with white water and spray, and synthesised sound. After feedback it reworked the design from a single rising tide into directional waves and a growing village. It playtested the game with a bot that chops, traces the water back from every hut in danger and builds the breakwater there, read the game state after every round to tune the numbers, and filmed the gameplay from the game's own camera.
 
 More games: https://saturaspace.com/games
 
 ## Model and cost
 
-- Model: Claude Opus 5.5, high effort, in Claude Code inside Satura Space
-- Active time: 113 minutes
-- Cost: **$12.96** estimated at Anthropic API list prices (220 input, 191,645 output, 24,058,160 cache-read and 539,192 cache-write tokens)
+- Model: Claude Opus 5.5, high effort, in Claude Code inside Satura Space (plus one Opus helper agent that reworked the wave and water visuals)
+- Active time: 163 minutes
+- Cost: **$20.28** estimated at Anthropic API list prices (320 input, 330,431 output, 36,442,399 cache-read and 931,925 cache-write tokens)
 
 ## Credits
 

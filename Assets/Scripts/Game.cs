@@ -101,6 +101,8 @@ namespace Cove
             best = PlayerPrefs.GetInt("cove_best", 0);
             lit = new Material(litShader);
             waterMat = new Material(waterShader);
+            var ws = Resources.Load<Shader>("CoveWave"); if (ws == null) ws = Shader.Find("Cove/Wave");
+            waveMat = new Material(ws != null ? ws : litShader);
             ghostMat = new Material(fxShader);
             ghostMat.SetColor("_Color", new Color(0.75f, 0.95f, 1f, 0.35f)); ghostMat.SetFloat("_UseVC", 0); ghostMat.SetFloat("_Soft", 0);
             ghostMat.SetFloat("_Src", (float)BlendMode.SrcAlpha); ghostMat.SetFloat("_Dst", (float)BlendMode.OneMinusSrcAlpha); ghostMat.renderQueue = 3010;
@@ -270,6 +272,7 @@ namespace Cove
                 far.Box(p + new Vector3(-0.5f, 3.8f, 0.2f), new Vector3(1.6f, 1.2f, 1.6f), cLeaf);
             }
             MeshObj("FarIslets", world, far.Build("far"), lit, Vector3.zero, false);
+            BuildSpray();
         }
 
         // ---------------------------------------------------------------- island
@@ -329,7 +332,7 @@ namespace Cove
             if (lows.Count > 0) AddHut(lows[0].x, lows[0].y);
             wave = 0; saved = 0;
             Sea();
-            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { surge[x, z] = 0; shown[x, z] = 0; }
+            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { surge[x, z] = 0; shown[x, z] = 0; arrT[x, z] = NoArrival; }
             PickWave();
             predDirty = true;
             BuildWaterMesh();
@@ -554,77 +557,180 @@ namespace Cove
         public int HutsInDanger() { int n = 0; foreach (var h in huts) if (!h.lost && HutHit(h, pred)) n++; return n; }
         public int HutsAlive() { int n = 0; foreach (var h in huts) if (!h.lost) n++; return n; }
 
-        // the water mesh: calm sea plus the surge, one quad grid per wet cell at its own height
+        // the water mesh: calm sea plus the surge as ONE continuous height field. Cell corners are shared by the cells around
+        // them (height = the highest wet cell, pulled down toward lower dry ground beside it), each wet cell is 4x4 sub-quads
+        // interpolated between its corners, skirts fall from the edge to lower dry ground, and the sea frame shares the island's
+        // border vertices so calm sea, surge and frame join without seams.
+        const int WS = 4;
+        const float SeaY = SEA - 0.1f, NoArrival = -999f;
+        static readonly float[] outerXs = { -96.5f, -66.5f, -46.5f, -32.5f, -22.5f, -16.5f, -12.5f, -10.5f, -9f, -8f, -7.25f };
+        float[] coordsOuter, coordsIsland, gridH = new float[0];
+        readonly float[,] cornH = new float[N + 1, N + 1], cornA = new float[N + 1, N + 1], cornS = new float[N + 1, N + 1];
+        readonly float[,] wD = new float[N, N], waterLv = new float[N, N];
+        readonly float[,] arrT = new float[N, N];
+        readonly List<Vector3> wv = new List<Vector3>(), wn = new List<Vector3>(); readonly List<Color> wc = new List<Color>();
+        readonly List<Vector2> wuv = new List<Vector2>(); readonly List<int> wt = new List<int>();
+
         float CellLevel(int x, int z) => Mathf.Max(sea[x, z] ? SEA : 0f, shown[x, z]);
 
         void BuildWaterMesh()
         {
-            var lv = new float[N, N];
-            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { float l = CellLevel(x, z); lv[x, z] = l > Top(x, z) + 0.02f ? l : 0f; }
-            BuildWater(waterMesh, lv, true, true);
+            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { float l = CellLevel(x, z); waterLv[x, z] = l > Top(x, z) + 0.02f ? l : 0f; }
+            BuildWater(waterMesh, waterLv, true, true, arrT);
         }
 
-        void BuildWater(Mesh m, float[,] lv, bool outer, bool foamEdges)
+        static float[] WaterCoords(bool outer)
         {
-            var v = new List<Vector3>(); var c = new List<Color>(); var t = new List<int>();
-            const int S = 4;
-            for (int x = 0; x < N; x++)
-            for (int z = 0; z < N; z++)
+            var l = new List<float>();
+            if (outer) l.AddRange(outerXs);
+            for (int i = 0; i <= N * WS; i++) l.Add(-6.5f + i / (float)WS);
+            if (outer) for (int i = outerXs.Length - 1; i >= 0; i--) l.Add(-outerXs[i]);
+            return l.ToArray();
+        }
+
+        static float Bil(float[,] c, float fx, float fz)
+        {
+            int a = Mathf.Min((int)fx, N - 1), b = Mathf.Min((int)fz, N - 1); float u = fx - a, w = fz - b;
+            return Mathf.Lerp(Mathf.Lerp(c[a, b], c[a + 1, b], u), Mathf.Lerp(c[a, b + 1], c[a + 1, b + 1], u), w);
+        }
+
+        bool WetAt(int x, int z, bool outer) => In(x, z) ? wD[x, z] > -50f : outer;
+
+        // foam band along dry land that rises out of the water (distance to the nearest such cell, 0.3 wide)
+        float EdgeFoam(float fx, float fz, float h)
+        {
+            int ix = Mathf.Min((int)fx, N - 1), iz = Mathf.Min((int)fz, N - 1); float f = 0;
+            for (int x = ix - 1; x <= ix + 1; x++)
+            for (int z = iz - 1; z <= iz + 1; z++)
             {
-                float y = lv[x, z]; if (y <= 0) continue;
-                bool wl = Dry(lv, x - 1, z, y), wr = Dry(lv, x + 1, z, y), wd = Dry(lv, x, z - 1, y), wu = Dry(lv, x, z + 1, y);
-                bool shore = wl || wr || wd || wu;
-                int b = v.Count;
-                for (int i = 0; i <= S; i++)
-                for (int j = 0; j <= S; j++)
+                if (!In(x, z) || wD[x, z] > -50f || Top(x, z) < h + 0.08f) continue;
+                float dx = Mathf.Max(0, Mathf.Max(x - fx, fx - (x + 1))), dz = Mathf.Max(0, Mathf.Max(z - fz, fz - (z + 1)));
+                f = Mathf.Max(f, 1 - Mathf.Sqrt(dx * dx + dz * dz) / 0.3f);
+            }
+            return f;
+        }
+
+        void BuildWater(Mesh m, float[,] lv, bool outer, bool foamEdges, float[,] arr = null)
+        {
+            // display height of each wet cell (a little under its level, like the calm sea at SEA - 0.1); dry = -100
+            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) wD[x, z] = lv[x, z] > 0 ? lv[x, z] - 0.1f : -100f;
+            for (int a = 0; a <= N; a++)
+            for (int b = 0; b <= N; b++)
+            {
+                float h = -100f, wtop = 0f, ar = NoArrival; bool shore = false;
+                for (int q = 0; q < 4; q++)
                 {
-                    float u = i / (float)S, w = j / (float)S;
-                    v.Add(new Vector3(x - C - 0.5f + u, y - 0.1f, z - C - 0.5f + w));
-                    float foam = 0;
-                    if (foamEdges)
+                    int cx = a - 1 + (q & 1), cz = b - 1 + (q >> 1);
+                    if (!In(cx, cz)) { if (outer) h = Mathf.Max(h, SeaY); continue; }
+                    if (wD[cx, cz] > -50f) { h = Mathf.Max(h, wD[cx, cz]); wtop = Mathf.Max(wtop, Top(cx, cz)); if (arr != null) ar = Mathf.Max(ar, arr[cx, cz]); }
+                    else shore = true;
+                }
+                // a dry cell lower than the water, beside a wet one: the surface slopes down to it instead of hanging over it
+                for (int q = 0; q < 4; q++)
+                {
+                    int cx = a - 1 + (q & 1), cz = b - 1 + (q >> 1);
+                    if (!In(cx, cz) || wD[cx, cz] > -50f) continue;
+                    int q1 = q ^ 1, q2 = q ^ 2;
+                    bool edgeWet = WetAt(a - 1 + (q1 & 1), b - 1 + (q1 >> 1), outer) || WetAt(a - 1 + (q2 & 1), b - 1 + (q2 >> 1), outer);
+                    float t = Top(cx, cz);
+                    if (edgeWet && t < h) h = Mathf.Min(h, Mathf.Max(t + 0.06f, wtop + 0.04f));
+                }
+                if (h < -50f) h = outer ? SeaY : 0f;
+                cornH[a, b] = h; cornA[a, b] = ar; cornS[a, b] = shore ? 1f : 0.5f;
+            }
+
+            var co = outer ? (coordsOuter ??= WaterCoords(true)) : (coordsIsland ??= WaterCoords(false));
+            int n = co.Length;
+            if (gridH.Length < n * n) gridH = new float[n * n];
+            wv.Clear(); wn.Clear(); wc.Clear(); wuv.Clear(); wt.Clear();
+            for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+            {
+                float X = co[i], Z = co[j];
+                float fx = Mathf.Clamp(X + 6.5f, 0, N), fz = Mathf.Clamp(Z + 6.5f, 0, N);
+                float h = Bil(cornH, fx, fz), r, g = 0, ar = NoArrival;
+                float ox = Mathf.Max(0, Mathf.Abs(X) - 6.5f), oz = Mathf.Max(0, Mathf.Abs(Z) - 6.5f);
+                float dd = Mathf.Sqrt(ox * ox + oz * oz);
+                if (dd > 0.001f)
+                {
+                    // the sea frame: surge water spilling off the island eases back down to the calm sea
+                    float k = Mathf.Clamp01(dd / 5.5f); k = k * k * (3 - 2 * k);
+                    h = Mathf.Lerp(h, SeaY, k);
+                    r = Mathf.Clamp01(1 - dd / 6f) * 0.5f;
+                    if (k < 1) ar = Bil(cornA, fx, fz);
+                }
+                else
+                {
+                    r = Bil(cornS, fx, fz);
+                    ar = Bil(cornA, fx, fz);
+                    if (foamEdges) g = EdgeFoam(fx, fz, h);
+                }
+                if (foamEdges) { float s = Mathf.Clamp01((h - SeaY - 0.04f) / 0.3f); g = Mathf.Max(g, 0.22f * s); }
+                gridH[i * n + j] = h;
+                wv.Add(new Vector3(X, h, Z)); wc.Add(new Color(r, Mathf.Clamp01(g), 0, 1)); wuv.Add(new Vector2(ar, 0));
+            }
+            for (int i = 0; i < n; i++)
+            for (int j = 0; j < n; j++)
+            {
+                int i0 = Mathf.Max(i - 1, 0), i1 = Mathf.Min(i + 1, n - 1), j0 = Mathf.Max(j - 1, 0), j1 = Mathf.Min(j + 1, n - 1);
+                float sx = (gridH[i1 * n + j] - gridH[i0 * n + j]) / (co[i1] - co[i0]);
+                float sz = (gridH[i * n + j1] - gridH[i * n + j0]) / (co[j1] - co[j0]);
+                wn.Add(new Vector3(-sx, 1, -sz).normalized);
+            }
+            for (int i = 0; i < n - 1; i++)
+            for (int j = 0; j < n - 1; j++)
+            {
+                float cx = (co[i] + co[i + 1]) * 0.5f, cz = (co[j] + co[j + 1]) * 0.5f;
+                if (Mathf.Abs(cx) < 6.5f && Mathf.Abs(cz) < 6.5f)
+                {
+                    int x = Mathf.FloorToInt(cx + 6.5f), z = Mathf.FloorToInt(cz + 6.5f);
+                    if (wD[x, z] < -50f) continue;
+                }
+                else if (!outer) continue;
+                int q0 = i * n + j, q1 = q0 + 1, q2 = q0 + n, q3 = q2 + 1;
+                wt.Add(q0); wt.Add(q1); wt.Add(q2); wt.Add(q2); wt.Add(q1); wt.Add(q3);
+            }
+            // skirts: where a wet cell meets lower dry ground, a foamy fall from the edge down to that ground
+            if (foamEdges)
+            {
+                int o = outer ? outerXs.Length : 0;
+                for (int x = 0; x < N; x++)
+                for (int z = 0; z < N; z++)
+                {
+                    if (wD[x, z] < -50f) continue;
+                    foreach (var d in D4)
                     {
-                        if (wl) foam = Mathf.Max(foam, 1 - u / 0.3f);
-                        if (wr) foam = Mathf.Max(foam, 1 - (1 - u) / 0.3f);
-                        if (wd) foam = Mathf.Max(foam, 1 - w / 0.3f);
-                        if (wu) foam = Mathf.Max(foam, 1 - (1 - w) / 0.3f);
-                        if (y > SEA + 0.05f) foam = Mathf.Max(foam, 0.35f);
+                        int ax = x + d.x, az = z + d.y;
+                        if (!In(ax, az) || wD[ax, az] > -50f) continue;
+                        float bot = Top(ax, az) - 0.03f;
+                        int b = wv.Count; bool any = false;
+                        var nrm = new Vector3(d.x, 0, d.y);
+                        for (int k = 0; k <= WS; k++)
+                        {
+                            int gi = d.x != 0 ? o + (d.x > 0 ? x + 1 : x) * WS : o + x * WS + k;
+                            int gj = d.x != 0 ? o + z * WS + k : o + (d.y > 0 ? z + 1 : z) * WS;
+                            int id = gi * n + gj; var p = wv[id];
+                            if (p.y > bot + 0.02f) any = true;
+                            wv.Add(p); wn.Add(nrm); wc.Add(new Color(0.8f, 0.7f, 0, 1)); wuv.Add(wuv[id]);
+                            wv.Add(new Vector3(p.x, Mathf.Min(bot, p.y), p.z)); wn.Add(nrm); wc.Add(new Color(0.8f, 0.95f, 0, 0)); wuv.Add(wuv[id]);
+                        }
+                        if (!any) { wv.RemoveRange(b, wv.Count - b); wn.RemoveRange(b, wn.Count - b); wc.RemoveRange(b, wc.Count - b); wuv.RemoveRange(b, wuv.Count - b); continue; }
+                        for (int k = 0; k < WS; k++)
+                        {
+                            int t0 = b + k * 2, b0 = t0 + 1, t1 = t0 + 2, b1 = t0 + 3;
+                            if (wv[t0].y <= wv[b0].y + 0.01f && wv[t1].y <= wv[b1].y + 0.01f) continue;
+                            // wind it to face the dry side
+                            var e = wv[t1] - wv[t0]; e.y = 0;
+                            bool flip = Vector3.Dot(Vector3.Cross(e, Vector3.down), nrm) < 0;
+                            if (!flip) { wt.Add(t0); wt.Add(t1); wt.Add(b1); wt.Add(t0); wt.Add(b1); wt.Add(b0); }
+                            else { wt.Add(t0); wt.Add(b1); wt.Add(t1); wt.Add(t0); wt.Add(b0); wt.Add(b1); }
+                        }
                     }
-                    c.Add(new Color(shore ? 1 : 0.4f, Mathf.Clamp01(foam), 0, 1));
-                }
-                for (int i = 0; i < S; i++)
-                for (int j = 0; j < S; j++)
-                {
-                    int q0 = b + i * (S + 1) + j, q1 = q0 + 1, q2 = q0 + S + 1, q3 = q2 + 1;
-                    t.Add(q0); t.Add(q1); t.Add(q2); t.Add(q2); t.Add(q1); t.Add(q3);
                 }
             }
-            if (outer)
-            {
-                var xs = new List<float> { -96.5f, -66.5f, -46.5f, -32.5f, -22.5f, -16.5f, -12.5f, -10.5f, -9f, -8f, -7.25f };
-                var all = new List<float>(xs);
-                for (int i = 0; i <= N; i++) all.Add(-6.5f + i);
-                for (int i = xs.Count - 1; i >= 0; i--) all.Add(-xs[i]);
-                int n = all.Count, b = v.Count;
-                for (int i = 0; i < n; i++) for (int j = 0; j < n; j++)
-                {
-                    v.Add(new Vector3(all[i], SEA - 0.1f, all[j]));
-                    float dd = Mathf.Max(Mathf.Abs(all[i]), Mathf.Abs(all[j]));
-                    c.Add(new Color(Mathf.Clamp01(1 - (dd - 6.5f) / 6f) * 0.5f, 0, 0, 1));
-                }
-                for (int i = 0; i < n - 1; i++) for (int j = 0; j < n - 1; j++)
-                {
-                    float cx = (all[i] + all[i + 1]) * 0.5f, cz = (all[j] + all[j + 1]) * 0.5f;
-                    if (Mathf.Abs(cx) < 6.5f && Mathf.Abs(cz) < 6.5f) continue;
-                    int q0 = b + i * n + j, q1 = q0 + 1, q2 = q0 + n, q3 = q2 + 1;
-                    t.Add(q0); t.Add(q1); t.Add(q2); t.Add(q2); t.Add(q1); t.Add(q3);
-                }
-            }
-            m.Clear(); m.SetVertices(v); m.SetColors(c); m.SetTriangles(t, 0);
-            var nr = new Vector3[v.Count]; for (int i = 0; i < nr.Length; i++) nr[i] = Vector3.up; m.normals = nr;
+            m.Clear(); m.SetVertices(wv); m.SetNormals(wn); m.SetColors(wc); m.SetUVs(0, wuv); m.SetTriangles(wt, 0);
             m.bounds = new Bounds(Vector3.zero, new Vector3(200, 20, 200));
         }
-
-        bool Dry(float[,] lv, int x, int z, float y) => In(x, z) && lv[x, z] <= 0 && Top(x, z) >= y - 0.02f;
 
         // ---------------------------------------------------------------- huts
         Feature AddHut(int x, int z)
@@ -677,7 +783,7 @@ namespace Cove
         {
             state = GameState.Tide; waveT = 0; waveDone = false; impacted = false; lostThisWave = 0;
             Predict(surge, null, null);
-            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) splashed[x, z] = false;
+            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { splashed[x, z] = false; arrT[x, z] = NoArrival; }
             sfx.Wave();
             ReleaseStroke();
             Hint("", "");
@@ -713,9 +819,11 @@ namespace Cove
                 {
                     bool arrive = shown[x, z] <= 0 && target > 0;
                     shown[x, z] = target; changed = true;
+                    if (arrive) arrT[x, z] = waveT;
                     if (arrive && target > Top(x, z))
                     {
-                        if (Random.value < 0.45f) Bits(CellPos(x, z, target), Hex("#e8fbff"), 2, 3f);
+                        var fw = new Vector3(dir.x, 0, dir.y);
+                        if (Random.value < 0.6f) for (int k = 0; k < 2; k++) Drop(CellPos(x, z, target - 0.1f) + Random.insideUnitSphere * 0.35f, fw * Random.Range(1f, 3f) + Vector3.up * Random.Range(2f, 4f) + Random.insideUnitSphere, Random.Range(0.08f, 0.18f), Random.Range(0.4f, 0.7f));
                         // water slams into the dry neighbours: spray
                         foreach (var d in D4)
                         {
@@ -725,7 +833,7 @@ namespace Cove
                             {
                                 splashed[ax, az] = true;
                                 var p = CellPos(ax, az, Mathf.Min(target, Top(ax, az)) + 0.3f) - new Vector3(d.x, 0, d.y) * 0.5f;
-                                Bits(p, Hex("#f2fdff"), 5, 5.5f);
+                                Splash(p, -new Vector3(d.x, 0, d.y), Mathf.Clamp(0.7f + (target - Top(x, z)) * 0.3f, 0.7f, 1.6f));
                                 sfx.Splash();
                             }
                         }
@@ -794,7 +902,7 @@ namespace Cove
 
         void EndWave()
         {
-            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { shown[x, z] = 0; surge[x, z] = 0; }
+            for (int x = 0; x < N; x++) for (int z = 0; z < N; z++) { shown[x, z] = 0; surge[x, z] = 0; arrT[x, z] = NoArrival; }
             Sea(); BuildWaterMesh();
             wave++;
             int alive = HutsAlive();
@@ -863,37 +971,239 @@ namespace Cove
             doomed.Add(d);
         }
 
-        // crest: a wall of water on the side the wave comes from, growing while the day runs out, then sweeping across
+        // ---------------------------------------------------------------- the wave
+        // A stylised breaking wave: a profile (back slope, curling lip, hollow face) swept along a 24-unit row of slices,
+        // rebuilt every frame. Each slice rides the flood under it: it rises toward the level the surge reaches there and
+        // collapses onto walls that hold. It waits on the horizon during the day (growing and curling as time runs out), then
+        // rolls in, crashes over the island and leaves white water behind.
+        class CrestFx
+        {
+            public Transform root; public Mesh mesh; public Vector3[] v; public Color[] c; public Vector2[] uv;
+            public float[] T, B, tmpT; public bool[] blocked, burst; public float foot, sprayAcc, mistAcc; public bool crashed, init;
+        }
+        const int CW = 49, CKb = 7, CK1 = 9, CK2 = 5, CK3 = 7, CK = CKb + CK1 + CK2 + CK3, CTip = CKb + CK1 - 1;
+        const float CHalf = 12f;
+        CrestFx cA, cB;
+        ParticleSystem drops, mist;
+        Material waveMat;
+        float waterFlow;
+
+        static float Sm(float t) { t = Mathf.Clamp01(t); return t * t * (3 - 2 * t); }
+
         void UpdateCrest(bool running, float s)
         {
-            if (crest == null) BuildCrest();
+            if (cA == null) BuildCrest();
             bool show = state == GameState.Day || (state == GameState.Tide && waveT < WaveRun + 0.6f);
             crest.gameObject.SetActive(show);
             crest2.gameObject.SetActive(show && dir2 != Vector2Int.zero);
             crestLbl.gameObject.SetActive(state == GameState.Day);
-            if (!show) return;
-            PlaceCrest(crest, dir, H, running, s);
-            if (dir2 != Vector2Int.zero) PlaceCrest(crest2, dir2, H - 0.3f, running, s);
+            float dt = Mathf.Min(Time.deltaTime, 0.05f) * simSpeed;
+            var main = drops.main; main.simulationSpeed = simSpeed; var mm = mist.main; mm.simulationSpeed = simSpeed;
+            if (!show) { cA.init = cB.init = false; SetWaveShade(false); return; }
+            PlaceCrest(cA, dir, H, running, s, dt);
+            if (dir2 != Vector2Int.zero) PlaceCrest(cB, dir2, H - 0.3f, running, s, dt); else cB.init = false;
+            SetWaveShade(running);
             var fwd = new Vector3(dir.x, 0, dir.y);
             crestLbl.transform.position = -fwd * 5.6f + Vector3.up * (H * 0.5f + 2.6f + Mathf.Sin(clock * 3f) * 0.15f);
             crestLbl.transform.rotation = cam.transform.rotation;
             crestLbl.text = (dir2 != Vector2Int.zero ? "BIG WAVE\n" : "WAVE ") + H.ToString("0.0") + "m";
         }
 
-        void PlaceCrest(Transform c, Vector2Int d, float h, bool running, float s)
+        void OnDestroy() { Shader.SetGlobalVector("_CoveWaveA", Vector4.zero); Shader.SetGlobalVector("_CoveWaveB", Vector4.zero); }
+
+        // the shade a rolling wave throws ahead of itself, read by the lit and water shaders
+        void SetWaveShade(bool running)
         {
-            var fwd = new Vector3(d.x, 0, d.y);
+            float k = running ? 0.42f * Sm(waveT / 0.4f) * (1f - Mathf.Clamp01((waveT - WaveRun) / 0.6f)) : 0f;
+            Shader.SetGlobalVector("_CoveWaveA", k > 0 ? new Vector4(dir.x, dir.y, cA.foot + 0.3f, k) : Vector4.zero);
+            Shader.SetGlobalVector("_CoveWaveB", k > 0 && dir2 != Vector2Int.zero ? new Vector4(dir2.x, dir2.y, cB.foot + 0.3f, k) : Vector4.zero);
+        }
+
+        // water level a slice of the wave is heading into; blocked = a wall or high ground holds it there
+        float LevelAhead(Vector3 p, Vector3 fwd, Vector3 right, float h, out bool blocked)
+        {
+            blocked = false;
+            float along = Vector3.Dot(p, fwd), side = Vector3.Dot(p, right);
+            if (Mathf.Abs(side) > 6.5f) return along < 6.5f ? h : SEA;
+            if (along > 6.5f) return SEA;
+            int x = Mathf.Clamp(Mathf.RoundToInt(p.x + C), 0, N - 1), z = Mathf.Clamp(Mathf.RoundToInt(p.z + C), 0, N - 1);
+            if (surge[x, z] > Top(x, z)) return surge[x, z];
+            blocked = true; return Top(x, z);
+        }
+
+        float LevelBehind(Vector3 p)
+        {
+            int x = Mathf.RoundToInt(p.x + C), z = Mathf.RoundToInt(p.z + C);
+            if (!In(x, z)) return SeaY;
+            float l = CellLevel(x, z);
+            return l > Top(x, z) ? l - 0.1f : Mathf.Max(SeaY, Top(x, z) - 0.3f);
+        }
+
+        void PlaceCrest(CrestFx cf, Vector2Int d, float h, bool running, float s, float dt)
+        {
+            var fwd = new Vector3(d.x, 0, d.y); var right = new Vector3(fwd.z, 0, -fwd.x);
             float grow = running ? 1f : Mathf.Lerp(0.35f, 1f, 1f - Mathf.Clamp01(dayT / Mathf.Max(1f, dayLen)));
-            float dist = running ? Mathf.Lerp(-7.8f, 8.5f, Mathf.Clamp01(s)) : -8.2f + Mathf.Sin(clock * 1.6f) * 0.2f;
+            float su = waveT / WaveRun * 1.25f - 0.1f;
+            // the foot follows the flood front (cells fill when the crest reaches them), easing out of its waiting spot
+            float foot = running ? -6f + 12f * su + Mathf.Lerp(-1.4f, 0.55f, Sm(waveT / 0.5f)) : -8.6f + Mathf.Sin(clock * 1.6f) * 0.15f;
             float fade = running ? 1f - Mathf.Clamp01((waveT - WaveRun) / 0.6f) : 1f;
-            c.position = fwd * dist + Vector3.up * -1.0f;
-            c.rotation = Quaternion.LookRotation(fwd);
-            SetCrest(c, (h + 1.0f) * grow * fade);
+            cf.root.SetPositionAndRotation(fwd * foot, Quaternion.LookRotation(fwd));
+            cf.foot = foot;
+            float follow = cf.init ? 1f - Mathf.Exp(-dt * 12f) : 1f;
+            float rise = 0, crash = 0, bore = 0;
+            for (int i = 0; i < CW; i++)
+            {
+                float x = -CHalf + i * (2f * CHalf / (CW - 1));
+                float taper = Sm((CHalf - Mathf.Abs(x)) / 3.2f);
+                float T, B; bool blk = false;
+                if (!running)
+                {
+                    T = SeaY + (h + 0.8f - SeaY) * grow * (1f + 0.06f * Mathf.Sin(x * 0.7f + clock * 1.3f));
+                    B = SeaY;
+                }
+                else
+                {
+                    float si = s + 0.045f * Mathf.Sin(x * 0.55f + d.x * 1.3f + d.y * 2.1f);
+                    rise = Sm((si + 0.1f) / 0.34f); crash = Sm((si - 0.24f) / 0.18f);
+                    float bump = Mathf.Lerp(Mathf.Lerp(1.0f, 1.0f + 0.4f * h, rise), 0.7f, crash);
+                    float lvA = LevelAhead(fwd * (foot + 0.5f) + right * x, fwd, right, h, out blk);
+                    T = blk ? lvA + 0.2f : lvA - 0.1f + bump;
+                    B = LevelBehind(fwd * (foot - 0.7f) + right * x);
+                    T = Mathf.Max(T, B + 0.25f);
+                    T = Mathf.Lerp(B - 0.4f, T, fade);
+                }
+                T = Mathf.Lerp(B - 0.3f, T, taper);
+                if (!cf.init) { cf.T[i] = T; cf.B[i] = B; }
+                cf.T[i] = Mathf.Lerp(cf.T[i], T, follow); cf.B[i] = Mathf.Lerp(cf.B[i], B, follow);
+                cf.blocked[i] = running && blk && taper > 0.5f && fade > 0.5f && (i & 1) == 0;
+            }
+            for (int i = 0; i < CW; i++) cf.tmpT[i] = (cf.T[Mathf.Max(i - 1, 0)] + 2f * cf.T[i] + cf.T[Mathf.Min(i + 1, CW - 1)]) * 0.25f;
+            for (int i = 0; i < CW; i++)
+            {
+                float x = -CHalf + i * (2f * CHalf / (CW - 1));
+                float taper = Sm((CHalf - Mathf.Abs(x)) / 3.2f);
+                float c, foam;
+                if (!running)
+                {
+                    c = Mathf.Lerp(0.1f, 0.62f, grow) + 0.06f * Mathf.Sin(clock * 2.1f + x * 0.4f);
+                    foam = 0.3f + 0.16f * grow; crash = 0;
+                }
+                else
+                {
+                    float si = s + 0.045f * Mathf.Sin(x * 0.55f + d.x * 1.3f + d.y * 2.1f);
+                    rise = Sm((si + 0.1f) / 0.34f); crash = Sm((si - 0.24f) / 0.18f); bore = Sm((si - 0.4f) / 0.22f);
+                    c = Mathf.Lerp(Mathf.Lerp(0.6f, 1f, rise), 0.3f, bore);
+                    foam = Mathf.Lerp(0.45f, 0.62f, rise) + 0.3f * crash;
+                }
+                float Ti = cf.tmpT[i], Bi = cf.B[i];
+                float R0 = Mathf.Clamp((Ti - SeaY) * 0.33f, 0.25f, 1.8f) * (1f - 0.3f * crash) * Mathf.Lerp(0.3f, 1f, taper);
+                Profile(cf, i, x, Ti, Bi, c * taper, R0, foam, crash);
+            }
+            cf.mesh.vertices = cf.v; cf.mesh.colors = cf.c; cf.mesh.uv = cf.uv;
+            cf.mesh.RecalculateNormals();
+            cf.init = true;
+            CrestSpray(cf, fwd, running, s, grow, fade, dt);
+        }
+
+        // one slice of the profile: back slope, outer lip spiral, inner lip, face down to the foot (local z forward, y world height)
+        void Profile(CrestFx cf, int i, float x, float T, float B, float c, float R0, float foam, float crash)
+        {
+            int o = i * CK;
+            float Bb = B - 0.35f, Lb = Mathf.Clamp(1.5f + 1.7f * (T - B), 2f, 7f);
+            float cc = Mathf.Clamp01(c);
+            float thm = Mathf.PI * (0.25f + 0.7f * cc), thr = Mathf.Min(thm, Mathf.PI * 0.5f);
+            float cy = T - R0, span = Mathf.Max(T - SeaY, 0.3f);
+            pCf = cf; pIdx = o; pX = x; pBase = Mathf.Min(B, SeaY + 0.6f) - 0.5f; pSpan = Mathf.Max(T - pBase, 0.3f); pArc = 0; pPrev = new Vector2(-Lb, Bb);
+            for (int j = 0; j < CKb; j++)
+            {
+                float t = j / (float)CKb, e = t * t * (3 - 2 * t);
+                PPut(new Vector2(-Lb * (1 - t), Bb + (T - Bb) * e), foam * Sm((e - 0.88f) / 0.12f) * 0.55f + crash * 0.3f * e * e, 0.65f * Sm((e - 0.45f) / 0.55f));
+            }
+            for (int j = 0; j < CK1; j++)
+            {
+                float u = j / (CK1 - 1f), th = thm * u, R = R0 * (1 - 0.3f * th / Mathf.PI);
+                // when it crashes the lip droops toward the water ahead
+                float droop = crash * R0 * 0.7f * u * u;
+                PPut(new Vector2(R * Mathf.Sin(th), cy + R * Mathf.Cos(th) - droop), Mathf.Lerp(foam * 0.45f, foam * 1.5f + 0.15f, u * u), 1f);
+            }
+            Vector2 pr = Vector2.zero;
+            for (int j = 0; j < CK2; j++)
+            {
+                float u = j / (CK2 - 1f), th = Mathf.Lerp(thm, thr, u);
+                float R = R0 * (1 - 0.3f * th / Mathf.PI) - R0 * (0.1f + 0.45f * cc * u * u * (3 - 2 * u));
+                float droop = crash * R0 * 0.7f * (1 - u) * (1 - u);
+                pr = new Vector2(R * Mathf.Sin(th), cy + R * Mathf.Cos(th) - droop);
+                PPut(pr, foam * (1.4f - 0.9f * u), 0.85f);
+            }
+            var pf = new Vector2(Mathf.Lerp(R0 * 0.9f + 0.45f * span, -0.45f * R0, cc), -1.2f);
+            var cvx = new Vector2(pr.x + (pf.x - pr.x) * 0.8f, pr.y - (pr.y - pf.y) * 0.15f);
+            var ccv = new Vector2(pf.x, pr.y - (pr.y - pf.y) * 0.35f);
+            var q = Vector2.Lerp(cvx, ccv, cc);
+            for (int j = 1; j <= CK3; j++)
+            {
+                float t = j / (float)CK3;
+                var p = (1 - t) * (1 - t) * pr + 2 * (1 - t) * t * q + t * t * pf;
+                PPut(p, foam * 0.18f * (1 - t) + crash * 0.4f * (1 - t) * (1 - t), 0.7f * (1 - t));
+            }
+        }
+
+        CrestFx pCf; int pIdx; float pX, pSpan, pBase, pArc; Vector2 pPrev;
+        void PPut(Vector2 p, float g, float b)
+        {
+            pArc += (p - pPrev).magnitude; pPrev = p;
+            float hf = Mathf.Clamp01((p.y - pBase) / pSpan);
+            pCf.v[pIdx] = new Vector3(pX, p.y, p.x); pCf.c[pIdx] = new Color(hf, Mathf.Clamp01(g), b, 1); pCf.uv[pIdx] = new Vector2(pArc, pX);
+            pIdx++;
+        }
+
+        Vector3 CrestPoint(CrestFx cf, int i, int k) => cf.root.TransformPoint(cf.v[i * CK + k]);
+
+        void CrestSpray(CrestFx cf, Vector3 fwd, bool running, float s, float grow, float fade, float dt)
+        {
+            float rate = running ? (s < 0.3f ? 70f : 40f) * fade : 7f * grow, mrate = running ? 10f * fade : 1.6f * grow;
+            cf.sprayAcc += rate * dt; cf.mistAcc += mrate * dt;
+            while (cf.sprayAcc >= 1f)
+            {
+                cf.sprayAcc -= 1f;
+                int i = Random.Range(6, CW - 6);
+                var p = CrestPoint(cf, i, running && s > 0.35f ? CK - CK3 + 1 : CTip);
+                var v = fwd * Random.Range(1.5f, running ? 4.5f : 2f) + Vector3.up * Random.Range(1.5f, running ? 4.5f : 2.5f) + Random.insideUnitSphere * 1.2f;
+                Drop(p, v, Random.Range(0.12f, 0.28f), Random.Range(0.5f, 0.9f));
+            }
+            while (cf.mistAcc >= 1f)
+            {
+                cf.mistAcc -= 1f;
+                int i = Random.Range(6, CW - 6);
+                var p = CrestPoint(cf, i, CTip - 2);
+                Mist(p, fwd * Random.Range(0.5f, 2f) + Vector3.up * Random.Range(0.3f, 1.2f), Random.Range(1.1f, 2f), Random.Range(0.7f, 1.1f), 0.7f);
+            }
+            if (!running) { cf.crashed = false; for (int i = 0; i < CW; i++) cf.burst[i] = false; return; }
+            // the crash: a burst of spray along the whole lip
+            if (!cf.crashed && s > 0.3f)
+            {
+                cf.crashed = true;
+                for (int i = 4; i < CW - 4; i += 2)
+                {
+                    var p = CrestPoint(cf, i, CTip);
+                    for (int j = 0; j < 5; j++)
+                        Drop(p + Random.insideUnitSphere * 0.5f, fwd * Random.Range(2f, 6f) + Vector3.up * Random.Range(3.5f, 8f) + Random.insideUnitSphere * 2f, Random.Range(0.16f, 0.4f), Random.Range(0.7f, 1.2f));
+                    Mist(p + fwd * 0.6f, fwd * Random.Range(1f, 2.5f) + Vector3.up * Random.Range(1.5f, 3f), Random.Range(2.2f, 3.4f), Random.Range(0.9f, 1.3f), 0.9f);
+                }
+            }
+            // slices running into a wall that holds: they burst upward against it
+            for (int i = 0; i < CW; i++)
+            {
+                if (!cf.blocked[i] || cf.burst[i]) continue;
+                cf.burst[i] = true;
+                var p = CrestPoint(cf, i, CTip);
+                for (int j = 0; j < 6; j++) Drop(p, Vector3.up * Random.Range(3f, 6.5f) - fwd * Random.Range(0f, 1.5f) + Random.insideUnitSphere * 1.5f, Random.Range(0.14f, 0.3f), Random.Range(0.6f, 1f));
+                Mist(p, Vector3.up * 1.5f, Random.Range(1.2f, 2f), 0.9f, 0.7f);
+            }
         }
 
         void BuildCrest()
         {
-            crest = MakeCrest("Crest"); crest2 = MakeCrest("Crest2");
+            cA = MakeCrest("Crest"); cB = MakeCrest("Crest2"); crest = cA.root; crest2 = cB.root;
             var go = new GameObject("CrestLabel"); go.transform.SetParent(world, false);
             crestLbl = go.AddComponent<TextMeshPro>();
             crestLbl.font = font; if (fontOutline) crestLbl.fontSharedMaterial = fontOutline;
@@ -901,33 +1211,99 @@ namespace Cove
             crestLbl.textWrappingMode = TextWrappingModes.NoWrap;
         }
 
-        // a voxel wave: a wall of blue cubes (scaled to the wave height) with a white foam lip on top
-        Transform MakeCrest(string name)
+        CrestFx MakeCrest(string name)
         {
-            var root = new GameObject(name).transform; root.SetParent(world, false);
-            var body = new VB(); var foam = new VB();
-            int w = N + 10;
-            for (int i = 0; i < w; i++)
+            var cf = new CrestFx
             {
-                float x = i - (w - 1) * 0.5f;
-                float j = Mathf.Sin(i * 1.7f) * 0.5f + 0.5f;
-                body.Box(new Vector3(x, 0.5f, 0), new Vector3(1f, 1f, 1.3f), Color.Lerp(Hex("#1a74d0"), Hex("#2a8ae6"), j), Color.Lerp(Hex("#3aa6f2"), Hex("#56bdfa"), j));
-                foam.Box(new Vector3(x, 0.18f + j * 0.12f, 0.25f), new Vector3(1.02f, 0.38f, 1.0f), Color.white, Color.white);
-                foam.Box(new Vector3(x + 0.2f, 0.1f, 0.85f), new Vector3(0.6f, 0.3f, 0.5f), Hex("#e6f7ff"), Color.white);
-                if (i % 2 == 0) foam.Box(new Vector3(x - 0.15f, 0.45f + j * 0.15f, 0.1f), new Vector3(0.45f, 0.35f, 0.45f), Color.white, Color.white);
+                v = new Vector3[CW * CK], c = new Color[CW * CK], uv = new Vector2[CW * CK],
+                T = new float[CW], B = new float[CW], tmpT = new float[CW], blocked = new bool[CW], burst = new bool[CW]
+            };
+            var tri = new int[(CW - 1) * (CK - 1) * 6]; int t = 0;
+            for (int i = 0; i < CW - 1; i++)
+            for (int k = 0; k < CK - 1; k++)
+            {
+                int a = i * CK + k, b = a + 1, c2 = a + CK, d = c2 + 1;
+                tri[t++] = a; tri[t++] = b; tri[t++] = c2; tri[t++] = c2; tri[t++] = b; tri[t++] = d;
             }
-            var b = MeshObj("Body", root, body.Build("crestBody"), lit, Vector3.zero, true);
-            var f = MeshObj("Foam", root, foam.Build("crestFoam"), lit, Vector3.zero, true);
-            f.GetComponent<MeshRenderer>().sharedMaterial = lit;
-            return root;
+            cf.mesh = new Mesh { name = name }; cf.mesh.MarkDynamic();
+            cf.mesh.vertices = cf.v; cf.mesh.colors = cf.c; cf.mesh.uv = cf.uv; cf.mesh.triangles = tri;
+            cf.mesh.bounds = new Bounds(Vector3.zero, new Vector3(30, 20, 30));
+            var go = MeshObj(name, world, cf.mesh, waveMat, Vector3.zero, true);
+            cf.root = go.transform;
+            return cf;
         }
 
-        void SetCrest(Transform c, float height)
+        // ---------------------------------------------------------------- spray particles
+        void BuildSpray()
         {
-            var body = c.GetChild(0); var foam = c.GetChild(1);
-            body.localScale = new Vector3(1, Mathf.Max(0.05f, height), 1);
-            foam.localPosition = new Vector3(0, height - 0.05f + Mathf.Sin(clock * 4f) * 0.06f, 0);
-            foam.localScale = Vector3.one * Mathf.Clamp01(height * 2f);
+            var dropMat = new Material(fxShader); dropMat.SetFloat("_Soft", 0); dropMat.SetFloat("_UseVC", 1); dropMat.SetColor("_Color", Color.white);
+            dropMat.SetFloat("_Src", (float)BlendMode.SrcAlpha); dropMat.SetFloat("_Dst", (float)BlendMode.OneMinusSrcAlpha); dropMat.renderQueue = 3015;
+            drops = MakePS("Drops", dropMat, null, 700, 1.5f);
+            var sol = drops.sizeOverLifetime; sol.enabled = true;
+            sol.size = new ParticleSystem.MinMaxCurve(1f, new AnimationCurve(new Keyframe(0, 1), new Keyframe(0.7f, 0.9f), new Keyframe(1, 0)));
+            var mistMat = new Material(fxShader); mistMat.SetFloat("_Soft", 3); mistMat.SetFloat("_UseVC", 1); mistMat.SetColor("_Color", Color.white);
+            mistMat.SetFloat("_Src", (float)BlendMode.SrcAlpha); mistMat.SetFloat("_Dst", (float)BlendMode.OneMinusSrcAlpha); mistMat.renderQueue = 3020;
+            mist = MakePS("Mist", mistMat, null, 160, -0.06f);
+            var ms = mist.sizeOverLifetime; ms.enabled = true;
+            ms.size = new ParticleSystem.MinMaxCurve(1f, AnimationCurve.EaseInOut(0, 0.45f, 1, 1.3f));
+            var mc = mist.colorOverLifetime; mc.enabled = true;
+            var gr = new Gradient();
+            gr.SetKeys(new[] { new GradientColorKey(Color.white, 0), new GradientColorKey(Color.white, 1) },
+                       new[] { new GradientAlphaKey(0, 0), new GradientAlphaKey(1, 0.12f), new GradientAlphaKey(0.6f, 0.5f), new GradientAlphaKey(0, 1) });
+            mc.color = gr;
+            var lv = mist.limitVelocityOverLifetime; lv.enabled = true; lv.drag = 1.6f;
+        }
+
+        ParticleSystem MakePS(string name, Material mat, Mesh mesh, int max, float gravity)
+        {
+            var go = new GameObject(name); go.transform.SetParent(fxRoot, false);
+            var ps = go.AddComponent<ParticleSystem>();
+            ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+            var main = ps.main;
+            main.playOnAwake = false; main.loop = true; main.simulationSpace = ParticleSystemSimulationSpace.World;
+            main.maxParticles = max; main.startSpeed = 0; main.gravityModifier = gravity; main.startRotation3D = false;
+            var em = ps.emission; em.enabled = false;
+            var sh = ps.shape; sh.enabled = false;
+            var r = go.GetComponent<ParticleSystemRenderer>();
+            r.sharedMaterial = mat; r.shadowCastingMode = ShadowCastingMode.Off; r.receiveShadows = false; r.enableGPUInstancing = false;
+            if (mesh != null) { r.renderMode = ParticleSystemRenderMode.Mesh; r.mesh = mesh; }
+            else { r.renderMode = ParticleSystemRenderMode.Billboard; r.sortMode = ParticleSystemSortMode.None; }
+            ps.Play();
+            return ps;
+        }
+
+        static readonly Color dropA = new Color(1f, 1f, 1f), dropB = new Color(0.72f, 0.94f, 1f);
+
+        void Drop(Vector3 p, Vector3 v, float size, float life)
+        {
+            var e = new ParticleSystem.EmitParams
+            {
+                position = p, velocity = v, startSize = size, startLifetime = life,
+                startColor = Color.Lerp(dropA, dropB, Random.value * Random.value),
+                rotation = Random.Range(0f, 360f), angularVelocity = Random.Range(-400f, 400f)
+            };
+            drops.Emit(e, 1);
+        }
+
+        void Mist(Vector3 p, Vector3 v, float size, float life, float alpha)
+        {
+            var e = new ParticleSystem.EmitParams
+            {
+                position = p, velocity = v, startSize = size, startLifetime = life,
+                startColor = new Color(1f, 1f, 1f, alpha), rotation = Random.Range(0f, 360f)
+            };
+            mist.Emit(e, 1);
+        }
+
+        // water slamming into a wall: a fan of droplets thrown up and back, a puff of mist and a ring
+        void Splash(Vector3 p, Vector3 back, float power)
+        {
+            int n = Mathf.RoundToInt(12 * power);
+            for (int i = 0; i < n; i++)
+                Drop(p + Random.insideUnitSphere * 0.3f, back * Random.Range(0.5f, 2.5f) + Vector3.up * Random.Range(4f, 8f) * Mathf.Sqrt(power) + Random.insideUnitSphere * 1.5f,
+                     Random.Range(0.14f, 0.34f), Random.Range(0.6f, 1.0f));
+            for (int i = 0; i < 3; i++) Mist(p + Vector3.up * 0.4f, Vector3.up * Random.Range(1.2f, 2.8f) + back * 0.6f + Random.insideUnitSphere * 0.5f, Random.Range(1.1f, 1.9f), Random.Range(0.7f, 1f), 0.8f);
+            Ring(p - Vector3.up * 0.25f, new Color(1f, 1f, 1f, 0.85f), 1.8f);
         }
 
         // ---------------------------------------------------------------- actions
@@ -1150,6 +1526,10 @@ namespace Cove
             }
             waterMat.SetFloat("_Amp", state == GameState.Tide ? 0.12f : 0.06f);
             waterMat.SetFloat("_Surge", state == GameState.Tide ? Mathf.Clamp01(1f - waveT / (WaveRun + WaveHold + WaveDrain)) : 0f);
+            // white water: churns along the wave's travel while it runs, drifts back out while it drains
+            if (state == GameState.Tide) waterFlow += dt * (waveT < WaveRun + WaveHold ? 2.6f : -1.2f);
+            waterMat.SetFloat("_WaveT", state == GameState.Tide ? waveT : -1000f);
+            waterMat.SetVector("_WaveDir", new Vector4(dir.x, dir.y, waterFlow, 0));
             UpdatePrediction();
             AnimateWorld(dt);
             UpdateFx(dt);

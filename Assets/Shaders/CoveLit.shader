@@ -27,6 +27,16 @@ Shader "Cove/Lit"
             CBUFFER_START(UnityPerMaterial)
                 half4 _Color; half _Wrap; half _Rim; half4 _Emit;
             CBUFFER_END
+            // shade ahead of a rolling wave: xy = direction, z = position of its foot along it, w = strength (0 = none)
+            float4 _CoveWaveA, _CoveWaveB;
+            half WaveShade(float3 ws)
+            {
+                float d = dot(ws.xz, _CoveWaveA.xy) - _CoveWaveA.z;
+                half s = 1 - _CoveWaveA.w * smoothstep(-0.6, 0.4, d) * (1 - smoothstep(0.8, 4.5, d));
+                d = dot(ws.xz, _CoveWaveB.xy) - _CoveWaveB.z;
+                s -= _CoveWaveB.w * smoothstep(-0.6, 0.4, d) * (1 - smoothstep(0.8, 4.5, d));
+                return max(s, 0.45);
+            }
             struct A { float4 pos : POSITION; float3 n : NORMAL; half4 col : COLOR; UNITY_VERTEX_INPUT_INSTANCE_ID };
             struct V { float4 pos : SV_POSITION; float3 ws : TEXCOORD0; float3 n : TEXCOORD1; half4 col : COLOR; half fog : TEXCOORD2; };
             V vert (A i)
@@ -52,6 +62,7 @@ Shader "Cove/Lit"
                 float3 v = normalize(GetWorldSpaceViewDir(i.ws));
                 half rim = pow(1 - saturate(dot(n, v)), 3) * _Rim;
                 half3 c = base * (amb + L.color * diff * lerp(0.45, 1, sh)) + rim + _Emit.rgb;
+                c *= WaveShade(i.ws);
                 c = MixFog(c, i.fog);
                 return half4(c, 1);
             }
